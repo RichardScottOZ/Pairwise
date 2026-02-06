@@ -12,7 +12,8 @@ try:
 except ImportError:
     GEOSPATIAL_AVAILABLE = False
 
-from pairwise.buffer import pairwise_buffer, _detect_input_type
+from pairwise.buffer import pairwise_buffer
+from pairwise.utils import detect_input_type
 from pairwise.config import ParallelConfig
 
 
@@ -97,20 +98,20 @@ class TestDetectInputType(unittest.TestCase):
     def test_detect_geodataframe(self):
         """Test detection of GeoDataFrame."""
         gdf = gpd.GeoDataFrame(geometry=[Point(0, 0)])
-        result = _detect_input_type(gdf)
+        result = detect_input_type(gdf)
         self.assertEqual(result, "geopandas")
     
     @unittest.skipIf(not GEOSPATIAL_AVAILABLE, "Geospatial libraries not available")
     def test_detect_shapely_list(self):
         """Test detection of shapely geometry list."""
         geoms = [Point(0, 0), Point(1, 1)]
-        result = _detect_input_type(geoms)
+        result = detect_input_type(geoms)
         self.assertEqual(result, "shapely_list")
     
     def test_detect_generic(self):
         """Test detection of generic input."""
         generic = [1, 2, 3]
-        result = _detect_input_type(generic)
+        result = detect_input_type(generic)
         self.assertEqual(result, "generic")
 
 

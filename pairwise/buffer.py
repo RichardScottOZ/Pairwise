@@ -11,6 +11,7 @@ import warnings
 
 from .config import ParallelConfig
 from .core import PairwiseProcessor
+from .utils import detect_input_type, merge_geodataframe_results, merge_list_results
 
 
 def pairwise_buffer(
@@ -73,7 +74,7 @@ def pairwise_buffer(
     processor = PairwiseProcessor(config)
     
     # Detect input type
-    input_type = _detect_input_type(features)
+    input_type = detect_input_type(features)
     
     # Define buffer operation for a batch
     def buffer_batch(batch):
@@ -99,17 +100,9 @@ def pairwise_buffer(
     # Define merge function
     def merge_results(results):
         if input_type == "geopandas":
-            import geopandas as gpd
-            import pandas as pd
-            merged = pd.concat(results, ignore_index=True)
-            if dissolve:
-                # Dissolve all buffers into single geometry
-                merged = merged.dissolve()
-            return merged
+            return merge_geodataframe_results(results, dissolve=dissolve)
         elif input_type in ["shapely_list", "generic"]:
-            # Flatten list of lists
-            merged = [item for sublist in results for item in sublist]
-            return merged
+            return merge_list_results(results)
         return results
     
     # Process features in parallel
@@ -120,36 +113,3 @@ def pairwise_buffer(
     )
     
     return result
-
-
-def _detect_input_type(features: Any) -> str:
-    """
-    Detect the type of input features.
-    
-    Parameters
-    ----------
-    features : Any
-        Input features
-    
-    Returns
-    -------
-    str
-        Type identifier: "geopandas", "shapely_list", or "generic"
-    """
-    # Check for GeoDataFrame
-    type_name = type(features).__name__
-    module_name = type(features).__module__
-    
-    if "GeoDataFrame" in type_name and "geopandas" in module_name:
-        return "geopandas"
-    
-    # Check if it's a list/iterable of shapely geometries
-    try:
-        if hasattr(features, '__iter__') and len(features) > 0:
-            first_item = features[0] if hasattr(features, '__getitem__') else next(iter(features))
-            if hasattr(first_item, 'buffer') and 'shapely' in type(first_item).__module__:
-                return "shapely_list"
-    except (StopIteration, IndexError, TypeError):
-        pass
-    
-    return "generic"
