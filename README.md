@@ -12,6 +12,13 @@ Pairwise is a Python library that provides parallel processing capabilities for 
 
 - **Parallel Processing**: Automatically divides work across available CPU cores
 - **Flexible Configuration**: Control the number of processes used (all cores, specific count, or percentage)
+- **Multiple Operations**: Support for all major ESRI pairwise tools
+  - **Buffer**: Create buffer zones around features
+  - **Clip**: Extract features within a boundary
+  - **Dissolve**: Aggregate features by attributes
+  - **Erase**: Remove overlapping portions
+  - **Intersect**: Compute geometric intersections
+  - **Integrate**: Snap vertices within tolerance
 - **Multiple Input Types**: Works with GeoDataFrame, Shapely geometries, and more
 - **Extensible Architecture**: Core processing engine can be used for various geospatial operations
 - **ESRI-Compatible API**: Similar interface to ESRI's pairwise tools for easy migration
@@ -24,7 +31,9 @@ pip install -r requirements.txt
 
 ## Quick Start
 
-### Basic Buffer Operation
+### Basic Operations
+
+#### Buffer Operation
 
 ```python
 from pairwise import pairwise_buffer
@@ -38,6 +47,67 @@ gdf = gpd.GeoDataFrame(
 
 # Buffer with automatic parallel processing
 buffered = pairwise_buffer(gdf, distance=1.0)
+```
+
+#### Clip Operation
+
+```python
+from pairwise import pairwise_clip
+from shapely.geometry import box
+
+# Clip features to a boundary
+clip_boundary = box(0, 0, 2, 2)
+clipped = pairwise_clip(gdf, clip_boundary)
+```
+
+#### Dissolve Operation
+
+```python
+from pairwise import pairwise_dissolve
+
+# Create features with categories
+gdf = gpd.GeoDataFrame({
+    'category': ['A', 'A', 'B'],
+    'geometry': [box(0,0,1,1), box(1,0,2,1), box(0,1,1,2)]
+})
+
+# Dissolve by category
+dissolved = pairwise_dissolve(gdf, by='category')
+```
+
+#### Intersect Operation
+
+```python
+from pairwise import pairwise_intersect
+
+# Find intersections between two feature sets
+gdf1 = gpd.GeoDataFrame(geometry=[box(0,0,2,2)])
+gdf2 = gpd.GeoDataFrame(geometry=[box(1,1,3,3)])
+intersections = pairwise_intersect(gdf1, gdf2)
+```
+
+#### Erase Operation
+
+```python
+from pairwise import pairwise_erase
+
+# Remove portions that overlap with erase features
+erase_area = box(0.5, 0.5, 1.5, 1.5)
+erased = pairwise_erase(gdf, erase_area)
+```
+
+#### Integrate Operation
+
+```python
+from pairwise import pairwise_integrate
+from shapely.geometry import LineString
+
+# Snap vertices within tolerance
+lines = gpd.GeoDataFrame(geometry=[
+    LineString([(0, 0), (1, 0)]),
+    LineString([(1.001, 0), (2, 0)])
+])
+integrated = pairwise_integrate(lines, tolerance=0.01)
 ```
 
 ### Configure Parallel Processing
@@ -97,6 +167,11 @@ This approach provides significant performance improvements for large datasets, 
 |---------|---------------|--------------|
 | Parallel Processing | ✓ | ✓ |
 | Buffer Operations | ✓ | ✓ |
+| Clip Operations | ✓ | ✓ |
+| Dissolve Operations | ✓ | ✓ |
+| Erase Operations | ✓ | ✓ |
+| Intersect Operations | ✓ | ✓ |
+| Integrate Operations | ✓ | ✓ |
 | Configurable CPU Usage | ✓ | ✓ |
 | Open Source | ✗ | ✓ |
 | Python API | Limited | Full |
@@ -128,7 +203,11 @@ See the `examples/` directory for more detailed examples:
 
 ## API Reference
 
-### `pairwise_buffer(features, distance, config=None, dissolve=False, **kwargs)`
+### Core Operations
+
+All pairwise operations support parallel processing with configurable CPU usage.
+
+#### `pairwise_buffer(features, distance, config=None, dissolve=False, **kwargs)`
 
 Create buffer polygons using parallel processing.
 
@@ -140,6 +219,62 @@ Create buffer polygons using parallel processing.
 - `**kwargs`: Additional arguments passed to buffer operation
 
 **Returns:** Buffered features (same type as input)
+
+#### `pairwise_clip(input_features, clip_features, config=None)`
+
+Extract features that fall within clip boundary using parallel processing.
+
+**Parameters:**
+- `input_features`: Features to clip
+- `clip_features`: Clip boundary (GeoDataFrame, geometry, or list)
+- `config`: ParallelConfig object
+
+**Returns:** Clipped features
+
+#### `pairwise_dissolve(features, by=None, aggfunc='first', config=None)`
+
+Aggregate features based on attributes using parallel processing.
+
+**Parameters:**
+- `features`: Features to dissolve
+- `by`: Field name(s) to dissolve by (None = dissolve all)
+- `aggfunc`: Aggregation function for attributes
+- `config`: ParallelConfig object
+
+**Returns:** Dissolved features
+
+#### `pairwise_erase(input_features, erase_features, config=None)`
+
+Remove portions that overlap with erase features using parallel processing.
+
+**Parameters:**
+- `input_features`: Features to erase from
+- `erase_features`: Features defining areas to erase
+- `config`: ParallelConfig object
+
+**Returns:** Erased features
+
+#### `pairwise_intersect(input_features, intersect_features=None, config=None)`
+
+Compute geometric intersections using parallel processing.
+
+**Parameters:**
+- `input_features`: First feature set
+- `intersect_features`: Second feature set (None = self-intersect)
+- `config`: ParallelConfig object
+
+**Returns:** Intersection results
+
+#### `pairwise_integrate(features, tolerance, config=None)`
+
+Adjust vertices within tolerance for alignment using parallel processing.
+
+**Parameters:**
+- `features`: Features to integrate
+- `tolerance`: Distance tolerance for snapping vertices
+- `config`: ParallelConfig object
+
+**Returns:** Integrated features with adjusted vertices
 
 ### `ParallelConfig(factor=None)`
 
