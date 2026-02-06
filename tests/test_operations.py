@@ -42,7 +42,7 @@ class TestPairwiseClip(unittest.TestCase):
         # Check that all geometries are within clip bounds
         for geom in result.geometry:
             self.assertTrue(geom.is_valid)
-            self.assertTrue(geom.within(self.clip_geom) or geom.intersects(self.clip_geom))
+            self.assertTrue(geom.within(self.clip_geom))
     
     def test_clip_with_config(self):
         """Test clip with custom configuration."""
@@ -120,10 +120,14 @@ class TestPairwiseErase(unittest.TestCase):
         self.assertIsInstance(result, gpd.GeoDataFrame)
         self.assertGreater(len(result), 0)
         
-        # Check that erased area is not in result
+        # Check that erased area does not intersect erase geometry
         for geom in result.geometry:
             self.assertTrue(geom.is_valid)
-            self.assertFalse(geom.intersects(self.erase_geom.interior))
+            # Allow slight boundary touching due to floating point precision
+            if geom.intersects(self.erase_geom):
+                # If there's an intersection, it should be minimal (boundary only)
+                intersection = geom.intersection(self.erase_geom)
+                self.assertLess(intersection.area, 0.001, "Erase did not properly remove area")
     
     def test_erase_with_config(self):
         """Test erase with custom configuration."""

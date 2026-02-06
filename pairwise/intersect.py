@@ -115,9 +115,16 @@ def _intersect_geodataframe_batch(batch, intersect_features):
         for idx2, row2 in intersect_features.iterrows():
             geom2 = row2.geometry
             
-            # Skip self-intersection if same index
-            if idx1 == idx2 and batch is intersect_features:
-                continue
+            # Skip self-intersection using index comparison
+            # Note: This works for both same and different GeoDataFrames
+            if idx1 == idx2:
+                try:
+                    # Additional check: are they the same geometry?
+                    if geom1.equals(geom2):
+                        continue
+                except Exception:
+                    # If comparison fails, skip this pair
+                    continue
             
             if geom1.intersects(geom2):
                 try:

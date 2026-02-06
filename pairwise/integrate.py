@@ -135,7 +135,13 @@ def _snap_geometry(geom, reference_geometries, tolerance):
     """
     Snap a geometry's vertices to nearby reference geometries.
     
-    This is a simplified snapping implementation.
+    This is a simplified snapping implementation compared to ESRI's Integrate:
+    - Uses Shapely's snap function for vertex alignment
+    - Does not implement full topology rules
+    - Does not create clusters or rank features
+    - May not handle all edge cases that ESRI's implementation covers
+    
+    For production topology work, consider using a full topology engine.
     """
     try:
         from shapely.ops import snap

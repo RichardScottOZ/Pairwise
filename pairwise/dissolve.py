@@ -140,8 +140,14 @@ def _dissolve_geodataframe(features, by, aggfunc, config):
     return result
 
 
-def _dissolve_geometries(geometries, config):
-    """Dissolve a list of geometries into one."""
+def _dissolve_geometries(geometries, config=None):
+    """
+    Dissolve a list of geometries into one.
+    
+    Note: config parameter is accepted for API consistency but not used.
+    Geometry list dissolve uses a simple unary_union which cannot be
+    meaningfully parallelized.
+    """
     try:
         from shapely.ops import unary_union
         # For simple geometry list, just union all
