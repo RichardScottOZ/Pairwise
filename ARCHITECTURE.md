@@ -2,241 +2,58 @@
 
 ## Overview
 
-The Pairwise library implements parallel geospatial processing based on ESRI's pairwise functionality. The design follows a modular architecture with three main components:
+Pairwise provides a modular parallel geospatial processing engine inspired by ESRI's pairwise toolset. It separates parallel execution concerns (`config.py`, `core.py`) from geospatial utilities (`utils.py`) and individual vector operations.
 
 ## Core Components
 
-### 1. ParallelConfig (`pairwise/config.py`)
+### 1. `ParallelConfig` (`pairwise/config.py`)
 
-**Purpose**: Manages configuration for parallel processing.
+Manages worker count, execution backend, and parallelization threshold:
 
-**Key Features**:
-- Flexible process count specification (auto, integer, percentage)
-- Automatic CPU core detection
-- Validation and bounds checking
+- **Worker count (`factor`)**: `None` / `"auto"` (all cores), `0` / `"0%"` (single-process), positive `int`, `float` in `(0, 1]`, or percentage string `"0%"`–`"100%"`. Validated dynamically on assignment.
+- **Execution backend (`backend`)**:
+  - `"auto"` (default) -> `"threads"` (`ThreadPoolExecutor`). Shapely 2.x / GEOS C routines release the Python GIL, avoiding process spawn and pickle overhead (especially on Windows).
+  - `"threads"` -> `concurrent.futures.ThreadPoolExecutor`.
+  - `"processes"` -> `multiprocessing.Pool` for pure-Python CPU-bound workloads.
+- **Threshold (`min_features`)**: Small datasets below `min_features` run sequentially without pool startup overhead.
 
-**Design Pattern**: Configuration object with lazy evaluation.
+### 2. `PairwiseProcessor` (`pairwise/core.py`)
 
-```python
-config = ParallelConfig(factor="50%")  # Use 50% of cores
-num_processes = config.num_processes   # Calculated on access
-```
+Zero-dependency parallel execution engine:
 
-### 2. PairwiseProcessor (`pairwise/core.py`)
+- **Balanced batching**: Splits `N` items into `min(num_workers, N)` batches via `divmod`, distributing remainders evenly so no tiny tail batch is created.
+- **`process_features()`**: Unary batch processing with optional `batch_size`, `merge_function`, and `progress_callback(completed, total)`.
+- **`process_pairwise()`**: Binary batch processing against a second dataset (`features2`). In `processes` mode, `features2` is transmitted once per worker via a `Pool(initializer=...)` instead of re-pickled per batch.
 
-**Purpose**: Core parallel processing engine.
+### 3. Shared Utilities (`pairwise/utils.py`)
 
-**Key Features**:
-- Batch division and processing
-- Multiprocessing pool management
-- Result merging
-- Support for pairwise operations
+- Input type detection (`GeoDataFrame`, Shapely geometry sequence, generic iterable)
+- Active geometry column discovery (`get_geometry_column`)
+- Schema- and CRS-preserving empty `GeoDataFrame` creation (`empty_geodataframe_like`)
+- CRS mismatch validation (`validate_crs_match`) and geographic-CRS distance warnings (`warn_if_geographic_crs`)
+- Geometry-type filtering (`filter_geometry_by_type`) for `keep_geom_type`
+- Shapely 2.x `union_all` wrapper (`union_geometries`)
 
-**Design Pattern**: Strategy pattern for operations, with configurable batching.
+### 4. Geospatial Operations
 
-**Key Methods**:
+Every operation uses **module-level picklable worker classes** so it works identically under both `threads` and `processes` backends:
 
-- `process_features()`: Process features in parallel batches
-  - Divides input into batches
-  - Distributes across processes
-  - Merges results
-  
-- `process_pairwise()`: Process operations between two feature sets
-  - Useful for overlay operations
-  - Batches first set, compares with second
-  
-**Parallelization Strategy**:
+| Module | Operation | Key Technique |
+|---|---|---|
+| `pairwise/buffer.py` | `pairwise_buffer` | Scalar, column, or sequence distances; optional dissolve & single-sided |
+| `pairwise/clip.py` | `pairwise_clip` | `STRtree` / `shapely.prepare` pre-filtering + local intersection |
+| `pairwise/dissolve.py` | `pairwise_dissolve` | Pre-grouped parallel dissolve (`by != None`) or map-reduce union (`by=None`) |
+| `pairwise/erase.py` | `pairwise_erase` | `STRtree` / `shapely.prepare` fast pass-through for disjoint features |
+| `pairwise/intersect.py` | `pairwise_intersect` | `STRtree` candidate lookup + global offset upper-triangle dedup for self-intersect |
+| `pairwise/integrate.py` | `pairwise_integrate` | `STRtree` `dwithin` + union-find symmetric XY vertex clustering |
+| `pairwise/union.py` | `pairwise_union` | Composes parallel `pairwise_intersect` + symmetric `pairwise_erase` |
+| `pairwise/symmetric_difference.py` | `pairwise_symmetric_difference` | Composes parallel `pairwise_erase(A, B)` + `pairwise_erase(B, A)` |
+| `pairwise/spatial_join.py` | `pairwise_spatial_join` | Parallel `STRtree` predicate queries (`intersects`, `within`, `dwithin`, etc.) |
+| `pairwise/simplify.py` | `pairwise_simplify` | Parallel Douglas-Peucker simplification with `preserve_topology` |
 
-```
-Input Features (N items)
-         ↓
-    Batch Division (batch_size = N / num_processes)
-         ↓
-    ┌────┴────┬─────────┬─────────┐
-    ↓         ↓         ↓         ↓
-  Batch 1   Batch 2   Batch 3   Batch 4
-    ↓         ↓         ↓         ↓
- Process 1 Process 2 Process 3 Process 4
-    ↓         ↓         ↓         ↓
- Result 1  Result 2  Result 3  Result 4
-    └────┬────┴─────────┴─────────┘
-         ↓
-    Merge Results
-         ↓
-     Final Output
-```
+## Testing & CI
 
-### 3. Buffer Operations (`pairwise/buffer.py`)
-
-**Purpose**: Geospatial buffer operations using parallel processing.
-
-**Key Features**:
-- Auto-detection of input types (GeoDataFrame, Shapely list)
-- Support for buffer parameters (distance, resolution, cap_style)
-- Optional dissolve functionality
-- Type-preserving outputs
-
-**Design Pattern**: Facade pattern - simple interface wrapping complex parallel operations.
-
-## Multiprocessing Design
-
-### Pickle Compatibility
-
-Python's multiprocessing requires functions and data to be picklable. Key considerations:
-
-1. **Top-level Functions**: Operations must be defined at module level
-2. **Wrapper Classes**: Use `_BatchOperationWrapper` for complex operations
-3. **Data Serialization**: All batch data must be picklable
-
-### Process Pool Management
-
-- Uses `multiprocessing.Pool` for process management
-- Automatic cleanup via context manager
-- Configurable process count
-- Single-process mode for debugging
-
-## Data Flow
-
-### Example: Buffer Operation
-
-```python
-pairwise_buffer(gdf, distance=1.0, config=ParallelConfig(factor=4))
-```
-
-1. **Input Processing**:
-   - Detect input type (GeoDataFrame)
-   - Initialize PairwiseProcessor with config (4 processes)
-
-2. **Batch Creation**:
-   - Calculate batch_size = len(gdf) / 4
-   - Divide GeoDataFrame into 4 batches
-
-3. **Parallel Execution**:
-   - Create 4 worker processes
-   - Each process buffers its batch
-   - Processes run simultaneously
-
-4. **Result Merging**:
-   - Collect buffered batches
-   - Concatenate into single GeoDataFrame
-   - Optional: Dissolve overlapping buffers
-
-5. **Output**:
-   - Return merged GeoDataFrame
-
-## Extension Points
-
-### Adding New Operations
-
-To add a new geospatial operation:
-
-1. **Create operation module** (e.g., `pairwise/clip.py`)
-2. **Define batch operation**:
-   ```python
-   def clip_batch(batch):
-       # Process batch
-       return result
-   ```
-3. **Use PairwiseProcessor**:
-   ```python
-   def pairwise_clip(features, clip_layer, config=None):
-       processor = PairwiseProcessor(config)
-       return processor.process_features(
-           features=features,
-           operation=clip_batch,
-           merge_function=merge_results
-       )
-   ```
-4. **Export in `__init__.py`**
-
-### Custom Operations
-
-Users can define custom operations:
-
-```python
-processor = PairwiseProcessor(ParallelConfig(factor=4))
-
-def my_operation(batch):
-    # Your custom logic
-    return processed_batch
-
-results = processor.process_features(
-    features=data,
-    operation=my_operation,
-    merge_function=my_merge
-)
-```
-
-## Performance Considerations
-
-### When Parallel Processing Helps
-
-- **Large datasets**: 1000+ features
-- **Complex operations**: Computationally intensive
-- **Multi-core systems**: 4+ cores available
-- **Independent operations**: No dependencies between features
-
-### When Single Process is Better
-
-- **Small datasets**: < 100 features
-- **Simple operations**: Very fast per-feature
-- **Limited memory**: Processes duplicate data
-- **Debugging**: Easier to trace
-
-### Optimization Strategies
-
-1. **Batch Size**: Tune based on dataset size and operation complexity
-2. **Process Count**: Balance between parallelism and overhead
-3. **Memory Usage**: Monitor when working with large geometries
-4. **I/O Operations**: Minimize file I/O in parallel sections
-
-## Testing Strategy
-
-### Unit Tests
-
-- **Config Tests**: Validate configuration options
-- **Core Tests**: Test batch processing, parallelism
-- **Buffer Tests**: Verify geospatial operations
-
-### Integration Tests
-
-- **End-to-end**: Complete workflows
-- **Performance**: Benchmark parallel speedup
-- **Edge Cases**: Empty inputs, single features, large datasets
-
-### Continuous Integration
-
-- Run tests on multiple Python versions (3.7+)
-- Test with and without geospatial libraries
-- Verify examples run successfully
-
-## Future Enhancements
-
-### Planned Features
-
-1. **Additional Operations**:
-   - Pairwise clip
-   - Pairwise intersect
-   - Pairwise union
-   - Pairwise dissolve
-
-2. **Performance Improvements**:
-   - Spatial indexing for pairwise operations
-   - Chunked processing for very large datasets
-   - Dask integration for distributed computing
-
-3. **Monitoring**:
-   - Progress callbacks
-   - Performance metrics
-   - Memory usage tracking
-
-4. **Advanced Configuration**:
-   - Custom batch size strategies
-   - Adaptive parallelism
-   - GPU acceleration (via cuSpatial)
-
-## References
-
-- [ESRI Pairwise Tools](https://pro.arcgis.com/en/pro-app/latest/tool-reference/analysis/an-overview-of-the-pairwise-overlay-toolset.htm)
-- [Python Multiprocessing](https://docs.python.org/3/library/multiprocessing.html)
-- [GeoPandas Parallelization](https://geopandas.org/en/stable/docs/user_guide/parallel.html)
+- GitHub Actions (`.github/workflows/ci.yml`) runs:
+  1. `ruff` linting and `mypy` type checking
+  2. Core-only unit tests (zero geospatial dependencies)
+  3. Full geospatial + integration + multi-backend equivalence tests across Linux, Windows, and macOS on Python 3.10–3.13

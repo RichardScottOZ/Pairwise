@@ -1,156 +1,246 @@
 """
 Pairwise dissolve implementation.
 
-This module provides the pairwise_dissolve function, similar to ESRI's
-Pairwise Dissolve tool, which aggregates features based on attributes
-using parallel processing.
+Provides ``pairwise_dissolve``, inspired by ESRI's Pairwise Dissolve tool,
+aggregating features based on attributes (or globally) using two-stage
+map-reduce parallel processing.
 """
 
-from typing import Any, Optional, Union, List
+from __future__ import annotations
+
+from typing import Any
 
 from .config import ParallelConfig
-from .core import PairwiseProcessor
-from .utils import detect_input_type
+from .core import PairwiseProcessor, ProgressCallback
+from .utils import (
+    detect_input_type,
+    empty_geodataframe_like,
+    get_geometry_column,
+    union_geometries,
+)
+
+
+class _DissolvePartitionWorker:
+    """Picklable worker that dissolves a GeoDataFrame partition."""
+
+    def __init__(
+        self,
+        by: list[str] | None,
+        aggfunc: Any,
+        geom_col: str,
+    ) -> None:
+        self.by = by
+        self.aggfunc = aggfunc
+        self.geom_col = geom_col
+
+    def __call__(self, batch: Any) -> Any:
+        if len(batch) == 0:
+            return batch
+        if self.by is None:
+            return batch.dissolve(aggfunc=self.aggfunc)
+        return batch.dissolve(by=self.by, aggfunc=self.aggfunc, dropna=False)
+
+
+class _DissolveGroupChunkWorker:
+    """Picklable worker that dissolves a list of pre-grouped GeoDataFrames."""
+
+    def __init__(self, by: list[str], aggfunc: Any) -> None:
+        self.by = by
+        self.aggfunc = aggfunc
+
+    def __call__(self, group_chunks: list[Any]) -> Any:
+        import pandas as pd
+
+        dissolved_parts = []
+        for group_df in group_chunks:
+            if len(group_df) == 0:
+                continue
+            dissolved = group_df.dissolve(
+                by=self.by, aggfunc=self.aggfunc, dropna=False, as_index=False
+            )
+            dissolved_parts.append(dissolved)
+
+        if not dissolved_parts:
+            return None
+        return pd.concat(dissolved_parts, ignore_index=True)
+
+
+class _DissolveGeometryBatchWorker:
+    """Picklable worker that unions a batch of Shapely geometries."""
+
+    def __call__(self, batch: list[Any]) -> Any:
+        return union_geometries(batch)
 
 
 def pairwise_dissolve(
     features: Any,
-    by: Optional[Union[str, List[str]]] = None,
-    aggfunc: str = 'first',
-    config: Optional[ParallelConfig] = None
+    by: str | list[str] | None = None,
+    aggfunc: Any = "first",
+    config: ParallelConfig | None = None,
+    split_multipart: bool = False,
+    as_index: bool = False,
+    progress_callback: ProgressCallback | None = None,
 ) -> Any:
     """
     Aggregate features based on attributes using parallel processing.
-    
-    This function mimics ESRI's Pairwise Dissolve tool, dividing the input
-    features into batches and dissolving them in parallel across multiple
-    CPU cores for improved performance on large datasets.
-    
+
+    - When ``by`` is provided, features are pre-grouped without duplicating
+      the full dataset and group chunks are dissolved in parallel.
+    - When ``by`` is None, a two-stage map-reduce union dissolves batches in
+      parallel and then unions the partial results.
+
     Parameters
     ----------
-    features : Any
-        Input features to dissolve. Can be:
-        - GeoDataFrame (geopandas)
-        - List of geometries (shapely)
+    features : GeoDataFrame or Sequence[BaseGeometry]
+        Input features to dissolve.
     by : str or list of str, optional
-        Field name(s) to dissolve by. If None, dissolves all features into one.
-    aggfunc : str or dict, default 'first'
+        Column name(s) to dissolve by. If None, dissolves all features into one.
+    aggfunc : str, callable, or dict, default 'first'
         Aggregation function for non-geometry columns.
-        Can be 'first', 'last', 'sum', 'mean', 'min', 'max', etc.
     config : ParallelConfig, optional
-        Configuration for parallel processing. If None, uses all available cores.
-    
+        Parallel processing configuration.
+    split_multipart : bool, default False
+        If True, explode multipart geometries into singlepart features
+        (equivalent to ESRI's ``SINGLE_PART`` option).
+    as_index : bool, default False
+        If True and ``by`` is given, keep dissolve columns as the index
+        (matching GeoPandas ``dissolve``); if False, keep them as columns.
+    progress_callback : Callable[[int, int], None], optional
+        Optional callback ``(completed_batches, total_batches)``.
+
     Returns
     -------
-    Any
-        Dissolved features. Type matches input type when possible.
-        - GeoDataFrame input returns GeoDataFrame
-        - List input returns list with dissolved geometries
-    
-    Examples
-    --------
-    >>> import geopandas as gpd
-    >>> from shapely.geometry import box
-    >>> gdf = gpd.GeoDataFrame({
-    ...     'category': ['A', 'A', 'B'],
-    ...     'geometry': [box(0,0,1,1), box(1,0,2,1), box(0,1,1,2)]
-    ... })
-    >>> dissolved = pairwise_dissolve(gdf, by='category')
-    
-    >>> # Dissolve all into one
-    >>> dissolved_all = pairwise_dissolve(gdf)
+    GeoDataFrame or list
+        Dissolved features matching the input container type.
     """
-    # Detect input type
     input_type = detect_input_type(features)
-    
+
     if input_type == "geopandas":
-        return _dissolve_geodataframe(features, by, aggfunc, config)
-    elif input_type in ["shapely_list", "generic"]:
-        return _dissolve_geometries(features, config)
-    else:
-        raise ValueError(
-            f"Cannot dissolve features of type {type(features)}. "
-            "Features must be a GeoDataFrame or list of geometries."
+        return _dissolve_geodataframe(
+            features=features,
+            by=by,
+            aggfunc=aggfunc,
+            config=config,
+            split_multipart=split_multipart,
+            as_index=as_index,
+            progress_callback=progress_callback,
+        )
+    if input_type in ("shapely_list", "generic"):
+        return _dissolve_geometries(
+            features,
+            config=config,
+            split_multipart=split_multipart,
+            progress_callback=progress_callback,
         )
 
+    raise ValueError(
+        f"Cannot dissolve features of type {type(features).__name__}. "
+        "Features must be a GeoDataFrame or iterable of geometries."
+    )
 
-def _dissolve_geodataframe(features, by, aggfunc, config):
-    """Dissolve GeoDataFrame features."""
+
+def _dissolve_geodataframe(
+    features: Any,
+    by: str | list[str] | None,
+    aggfunc: Any,
+    config: ParallelConfig | None,
+    split_multipart: bool,
+    as_index: bool,
+    progress_callback: ProgressCallback | None,
+) -> Any:
     import geopandas as gpd
     import pandas as pd
-    
-    if by is None:
-        # Dissolve all features into one
-        # For parallel processing, we can't really parallelize a full dissolve
-        # So we do it in a single operation
-        return features.dissolve(aggfunc=aggfunc)
-    
-    # Initialize processor
+
+    geom_col = get_geometry_column(features)
+    crs = features.crs
+
+    if len(features) == 0:
+        return empty_geodataframe_like(features)
+
     processor = PairwiseProcessor(config)
-    
-    # Group by the dissolve field(s)
-    if isinstance(by, str):
-        by_list = [by]
+
+    if by is None:
+        # Map-reduce global dissolve: union geometries in parallel batches,
+        # then compute the final geometry union and exact attribute aggregation.
+        geoms = list(features[geom_col])
+        partial_unions = processor.process_features(
+            features=geoms,
+            operation=_DissolveGeometryBatchWorker(),
+            progress_callback=progress_callback,
+        )
+        final_geom = union_geometries(partial_unions)
+
+        # Compute exact attribute aggregation via pandas on non-geometry columns
+        non_geom_cols = [c for c in features.columns if c != geom_col]
+        if non_geom_cols:
+            dummy_key = pd.Series(0, index=features.index)
+            agg_df = features[non_geom_cols].groupby(dummy_key).agg(aggfunc)
+            agg_df = agg_df.reset_index(drop=True)
+            agg_df[geom_col] = [final_geom]
+            result = gpd.GeoDataFrame(agg_df, geometry=geom_col, crs=crs)
+        else:
+            result = gpd.GeoDataFrame({geom_col: [final_geom]}, geometry=geom_col, crs=crs)
     else:
-        by_list = list(by)
-    
-    # Get unique values for grouping
-    unique_groups = features.groupby(by_list).size().reset_index()[by_list]
-    
-    # Define dissolve operation for a batch of groups
-    def dissolve_batch(batch_groups):
-        results = []
-        for _, group_values in batch_groups.iterrows():
-            # Create filter for this group
-            mask = pd.Series([True] * len(features))
-            for col in by_list:
-                mask &= (features[col] == group_values[col])
-            
-            # Get features for this group
-            group_features = features[mask]
-            
-            if len(group_features) > 0:
-                # Dissolve this group
-                dissolved = group_features.dissolve(aggfunc=aggfunc)
-                # Add back the grouping columns
-                for col in by_list:
-                    dissolved[col] = group_values[col]
-                results.append(dissolved)
-        
-        if results:
-            return pd.concat(results)
+        by_list = [by] if isinstance(by, str) else list(by)
+        missing_cols = [c for c in by_list if c not in features.columns]
+        if missing_cols:
+            raise KeyError(
+                f"Dissolve column(s) {missing_cols} not found in GeoDataFrame."
+            )
+
+        # Pre-group cleanly (handles arbitrary indices and NaN keys, and sends
+        # each feature to exactly one worker instead of copying the whole table).
+        groups = [group_df for _, group_df in features.groupby(by_list, dropna=False, sort=False)]
+        if not groups:
+            return empty_geodataframe_like(features)
+
+        worker = _DissolveGroupChunkWorker(by=by_list, aggfunc=aggfunc)
+        partial_results = processor.process_features(
+            features=groups,
+            operation=worker,
+            progress_callback=progress_callback,
+        )
+        valid = [r for r in partial_results if r is not None and len(r) > 0]
+        if not valid:
+            return empty_geodataframe_like(features)
+
+        result = pd.concat(valid, ignore_index=True)
+        if not isinstance(result, gpd.GeoDataFrame):
+            result = gpd.GeoDataFrame(result, geometry=geom_col, crs=crs)
         else:
-            return gpd.GeoDataFrame()
-    
-    # Define merge function
-    def merge_results(results):
-        valid_results = [r for r in results if len(r) > 0]
-        if valid_results:
-            return pd.concat(valid_results, ignore_index=True)
-        else:
-            return gpd.GeoDataFrame()
-    
-    # Process in parallel
-    result = processor.process_features(
-        features=unique_groups,
-        operation=dissolve_batch,
-        merge_function=merge_results
-    )
-    
+            if result.geometry.name != geom_col and geom_col in result.columns:
+                result = result.set_geometry(geom_col)
+            if result.crs is None and crs is not None:
+                result = result.set_crs(crs)
+
+        if as_index:
+            result = result.set_index(by_list)
+
+    if split_multipart and len(result) > 0:
+        result = result.explode(index_parts=False).reset_index(drop=not as_index)
+
     return result
 
 
-def _dissolve_geometries(geometries, config=None):
-    """
-    Dissolve a list of geometries into one.
-    
-    Note: config parameter is accepted for API consistency but not used.
-    Geometry list dissolve uses a simple unary_union which cannot be
-    meaningfully parallelized.
-    """
-    try:
-        from shapely.ops import unary_union
-        # For simple geometry list, just union all
-        return [unary_union(list(geometries))]
-    except ImportError:
-        raise ImportError("shapely is required for dissolving geometry lists")
+def _dissolve_geometries(
+    geometries: Any,
+    config: ParallelConfig | None = None,
+    split_multipart: bool = False,
+    progress_callback: ProgressCallback | None = None,
+) -> list[Any]:
+    geoms = list(geometries)
+    if not geoms:
+        return []
+
+    processor = PairwiseProcessor(config)
+    partial_unions = processor.process_features(
+        features=geoms,
+        operation=_DissolveGeometryBatchWorker(),
+        progress_callback=progress_callback,
+    )
+    merged = union_geometries(partial_unions)
+    if merged.is_empty:
+        return []
+    if split_multipart and hasattr(merged, "geoms"):
+        return list(merged.geoms)
+    return [merged]

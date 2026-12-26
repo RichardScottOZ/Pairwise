@@ -1,115 +1,284 @@
 """
 Pairwise buffer implementation.
 
-This module provides the pairwise_buffer function, similar to ESRI's
-Pairwise Buffer tool, which creates buffer polygons around features
-using parallel processing.
+Provides ``pairwise_buffer``, inspired by ESRI's Pairwise Buffer tool,
+creating buffer polygons around features using parallel processing.
 """
 
-from typing import Any, Optional, Union
-import warnings
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
 
 from .config import ParallelConfig
-from .core import PairwiseProcessor
-from .utils import detect_input_type, merge_geodataframe_results, merge_list_results
+from .core import PairwiseProcessor, ProgressCallback
+from .utils import (
+    detect_input_type,
+    empty_geodataframe_like,
+    get_geometry_column,
+    merge_geodataframe_results,
+    merge_list_results,
+    warn_if_geographic_crs,
+)
+
+
+class _BufferBatchWorker:
+    """Picklable batch worker for buffer operations."""
+
+    def __init__(
+        self,
+        input_type: str,
+        distance: Any,
+        geom_col: str,
+        buffer_kwargs: dict[str, Any],
+    ) -> None:
+        self.input_type = input_type
+        self.distance = distance
+        self.geom_col = geom_col
+        self.buffer_kwargs = buffer_kwargs
+
+    def __call__(self, batch: Any) -> Any:
+        if self.input_type == "geopandas":
+            return self._buffer_geodataframe(batch)
+        return self._buffer_sequence(batch)
+
+    def _buffer_geodataframe(self, batch: Any) -> Any:
+        batch_copy = batch.copy()
+        if isinstance(self.distance, str):
+            dist_values = batch_copy[self.distance]
+        elif isinstance(batch_copy, tuple):
+            # Defensive fallback (not expected for GeoDataFrame)
+            dist_values = self.distance
+        else:
+            dist_values = self.distance
+        batch_copy[self.geom_col] = batch_copy[self.geom_col].buffer(
+            dist_values, **self.buffer_kwargs
+        )
+        return batch_copy
+
+    def _buffer_sequence(self, batch: Any) -> list[Any]:
+        # When per-feature distances are provided as a sequence, batch contains
+        # (geometry, distance) pairs.
+        if self.distance is None:
+            pairs = batch
+            try:
+                return [
+                    geom.buffer(dist, **self.buffer_kwargs)
+                    for geom, dist in pairs
+                ]
+            except AttributeError as exc:
+                raise ValueError(
+                    "Cannot buffer features: items must support .buffer()."
+                ) from exc
+
+        try:
+            return [
+                geom.buffer(self.distance, **self.buffer_kwargs)
+                for geom in batch
+            ]
+        except AttributeError as exc:
+            raise ValueError(
+                "Cannot buffer features: items must support .buffer() "
+                "or be a GeoDataFrame."
+            ) from exc
+
+
+class _BufferGeoDataFrameWithArrayWorker:
+    """Picklable batch worker when a GeoDataFrame uses a positional distance sequence."""
+
+    def __init__(self, geom_col: str, buffer_kwargs: dict[str, Any]) -> None:
+        self.geom_col = geom_col
+        self.buffer_kwargs = buffer_kwargs
+
+    def __call__(self, batch_pairs: Any) -> Any:
+        import pandas as pd
+
+        parts = []
+        for batch, dists in batch_pairs:
+            batch_copy = batch.copy()
+            batch_copy[self.geom_col] = batch_copy[self.geom_col].buffer(
+                dists, **self.buffer_kwargs
+            )
+            parts.append(batch_copy)
+        if len(parts) == 1:
+            return parts[0]
+        return pd.concat(parts, ignore_index=True)
 
 
 def pairwise_buffer(
     features: Any,
-    distance: Union[float, int],
-    config: Optional[ParallelConfig] = None,
+    distance: float | int | str | Iterable[float | int],
+    config: ParallelConfig | None = None,
     dissolve: bool = False,
-    **kwargs
+    dissolve_by: str | list[str] | None = None,
+    aggfunc: Any = "first",
+    single_sided: bool = False,
+    progress_callback: ProgressCallback | None = None,
+    **kwargs: Any,
 ) -> Any:
     """
     Create buffer polygons around features using parallel processing.
-    
-    This function mimics ESRI's Pairwise Buffer tool, dividing the input
-    features into batches and processing them in parallel across multiple
-    CPU cores for improved performance on large datasets.
-    
+
+    Mimics ESRI's Pairwise Buffer tool by dividing input features into
+    balanced batches and buffering them in parallel across workers.
+
     Parameters
     ----------
-    features : Any
-        Input features to buffer. Can be:
-        - GeoDataFrame (geopandas)
-        - List of geometries (shapely)
-        - Any iterable of geometric features
-    distance : float or int
-        Buffer distance in the units of the feature's coordinate system
+    features : GeoDataFrame or Sequence[BaseGeometry]
+        Input features to buffer.
+    distance : float, int, str, or Sequence[float]
+        Buffer distance in the coordinate system's units:
+        - Scalar ``float`` or ``int``: uniform buffer distance.
+        - ``str``: column name in a GeoDataFrame containing per-feature distances.
+        - Sequence/Series/array: per-feature distances matching ``len(features)``.
     config : ParallelConfig, optional
-        Configuration for parallel processing. If None, uses all available cores.
+        Parallel processing configuration. If None, uses default config.
     dissolve : bool, default False
-        Whether to dissolve overlapping buffers into single features
+        Whether to dissolve overlapping buffers into unified features.
+        Supported for both GeoDataFrames and geometry lists.
+    dissolve_by : str or list of str, optional
+        Column name(s) to dissolve by (GeoDataFrame only). Implies ``dissolve=True``.
+    aggfunc : str or dict, default 'first'
+        Aggregation function used when ``dissolve=True`` on a GeoDataFrame.
+    single_sided : bool, default False
+        If True, create a single-sided buffer (left for positive distance,
+        right for negative distance).
+    progress_callback : Callable[[int, int], None], optional
+        Optional callback ``(completed_batches, total_batches)``.
     **kwargs : dict
-        Additional keyword arguments passed to the buffer operation.
-        Common options include:
-        - resolution: Number of segments per circle quadrant (for shapely)
-        - cap_style: Buffer cap style (for shapely)
-        - join_style: Buffer join style (for shapely)
-    
+        Additional keyword arguments forwarded to Shapely/GeoPandas ``buffer()``
+        (e.g., ``quad_segs``, ``resolution``, ``cap_style``, ``join_style``,
+        ``mitre_limit``).
+
     Returns
     -------
-    Any
-        Buffered features. Type matches input type when possible.
-        - GeoDataFrame input returns GeoDataFrame
-        - List input returns list
-    
-    Examples
-    --------
-    >>> import geopandas as gpd
-    >>> from shapely.geometry import Point
-    >>> gdf = gpd.GeoDataFrame(geometry=[Point(0, 0), Point(1, 1)])
-    >>> buffered = pairwise_buffer(gdf, distance=1.0)
-    
-    >>> # Use specific number of processes
-    >>> config = ParallelConfig(factor=4)
-    >>> buffered = pairwise_buffer(gdf, distance=1.0, config=config)
-    
-    >>> # Use 50% of available cores
-    >>> config = ParallelConfig(factor=0.5)
-    >>> buffered = pairwise_buffer(gdf, distance=1.0, config=config)
+    GeoDataFrame or list
+        Buffered features matching the input container type.
     """
-    # Initialize processor
+    if isinstance(distance, bool):
+        raise ValueError(f"Invalid buffer distance: boolean {distance!r} is not allowed.")
+
     processor = PairwiseProcessor(config)
-    
-    # Detect input type
     input_type = detect_input_type(features)
-    
-    # Define buffer operation for a batch
-    def buffer_batch(batch):
-        if input_type == "geopandas":
-            # GeoDataFrame batch
-            import geopandas as gpd
-            batch_copy = batch.copy()
-            batch_copy['geometry'] = batch_copy.geometry.buffer(distance, **kwargs)
-            return batch_copy
-        elif input_type == "shapely_list":
-            # List of shapely geometries
-            return [geom.buffer(distance, **kwargs) for geom in batch]
-        else:
-            # Generic case - try to buffer each item
-            try:
-                return [item.buffer(distance, **kwargs) for item in batch]
-            except AttributeError:
-                raise ValueError(
-                    f"Cannot buffer features of type {type(features)}. "
-                    "Features must support .buffer() method or be a GeoDataFrame."
+
+    buffer_kwargs = dict(kwargs)
+    if single_sided:
+        buffer_kwargs["single_sided"] = True
+
+    if dissolve_by is not None:
+        dissolve = True
+
+    if input_type == "geopandas":
+        warn_if_geographic_crs(features, "pairwise_buffer")
+        geom_col = get_geometry_column(features)
+
+        if len(features) == 0:
+            return empty_geodataframe_like(features)
+
+        if isinstance(distance, str):
+            if distance not in features.columns:
+                raise KeyError(
+                    f"Distance column {distance!r} not found in GeoDataFrame."
                 )
-    
-    # Define merge function
-    def merge_results(results):
-        if input_type == "geopandas":
-            return merge_geodataframe_results(results, dissolve=dissolve)
-        elif input_type in ["shapely_list", "generic"]:
-            return merge_list_results(results)
-        return results
-    
-    # Process features in parallel
-    result = processor.process_features(
-        features=features,
-        operation=buffer_batch,
-        merge_function=merge_results
-    )
-    
-    return result
+            worker: Any = _BufferBatchWorker(
+                input_type="geopandas",
+                distance=distance,
+                geom_col=geom_col,
+                buffer_kwargs=buffer_kwargs,
+            )
+            results = processor.process_features(
+                features=features,
+                operation=worker,
+                progress_callback=progress_callback,
+            )
+        elif isinstance(distance, (int, float)):
+            worker = _BufferBatchWorker(
+                input_type="geopandas",
+                distance=distance,
+                geom_col=geom_col,
+                buffer_kwargs=buffer_kwargs,
+            )
+            results = processor.process_features(
+                features=features,
+                operation=worker,
+                progress_callback=progress_callback,
+            )
+        else:
+            dist_list = list(distance)
+            if len(dist_list) != len(features):
+                raise ValueError(
+                    f"Length of distance sequence ({len(dist_list)}) must match "
+                    f"number of features ({len(features)})."
+                )
+            n_batches = max(1, min(processor.config.num_processes, len(features)))
+            feat_batches = processor._create_balanced_batches(features, n_batches)
+            dist_batches = processor._create_balanced_batches(dist_list, n_batches)
+            paired = list(zip(feat_batches, dist_batches, strict=True))
+            array_worker = _BufferGeoDataFrameWithArrayWorker(
+                geom_col=geom_col, buffer_kwargs=buffer_kwargs
+            )
+            effective_config = ParallelConfig(
+                factor=processor.config.factor,
+                backend=processor.config.backend,
+                min_features=0
+                if len(features) >= processor.config.min_features
+                else len(paired) + 1,
+            )
+            batch_processor = PairwiseProcessor(effective_config)
+            results = batch_processor.process_features(
+                features=paired,
+                operation=array_worker,
+                batch_size=1,
+                progress_callback=progress_callback,
+            )
+
+        return merge_geodataframe_results(
+            results,
+            dissolve=dissolve,
+            dissolve_by=dissolve_by,
+            aggfunc=aggfunc,
+            template=features,
+        )
+
+    # Sequence / Shapely list / generic
+    if isinstance(distance, str):
+        raise ValueError(
+            "Column-name distance is only supported for GeoDataFrame inputs."
+        )
+
+    features_list = list(features)
+    if len(features_list) == 0:
+        return []
+
+    if isinstance(distance, (int, float)):
+        worker = _BufferBatchWorker(
+            input_type=input_type,
+            distance=distance,
+            geom_col="geometry",
+            buffer_kwargs=buffer_kwargs,
+        )
+        results = processor.process_features(
+            features=features_list,
+            operation=worker,
+            progress_callback=progress_callback,
+        )
+    else:
+        dist_list = list(distance)
+        if len(dist_list) != len(features_list):
+            raise ValueError(
+                f"Length of distance sequence ({len(dist_list)}) must match "
+                f"number of features ({len(features_list)})."
+            )
+        worker = _BufferBatchWorker(
+            input_type=input_type,
+            distance=None,
+            geom_col="geometry",
+            buffer_kwargs=buffer_kwargs,
+        )
+        results = processor.process_features(
+            features=list(zip(features_list, dist_list, strict=True)),
+            operation=worker,
+            progress_callback=progress_callback,
+        )
+
+    return merge_list_results(results, dissolve=dissolve)

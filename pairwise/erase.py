@@ -1,153 +1,247 @@
 """
 Pairwise erase implementation.
 
-This module provides the pairwise_erase function, similar to ESRI's
-Pairwise Erase tool, which removes portions of input features that
-overlap with erase features using parallel processing.
+Provides ``pairwise_erase``, inspired by ESRI's Pairwise Erase tool,
+removing portions of input features that overlap erase features using
+spatial indexing and parallel processing.
 """
 
-from typing import Any, Optional
+from __future__ import annotations
+
+import warnings
+from typing import Any, Literal
 
 from .config import ParallelConfig
-from .core import PairwiseProcessor
-from .utils import detect_input_type, merge_geodataframe_results, merge_list_results
+from .core import PairwiseProcessor, ProgressCallback
+from .utils import (
+    detect_input_type,
+    empty_geodataframe_like,
+    extract_geometries,
+    filter_geometry_by_type,
+    geom_dimension_group,
+    get_geometry_column,
+    merge_geodataframe_results,
+    merge_list_results,
+    union_geometries,
+    validate_crs_match,
+)
+
+ErrorPolicy = Literal["raise", "warn", "ignore"]
+
+
+class _EraseBatchWorker:
+    """
+    Picklable batch worker for erase operations using STRtree spatial indexing
+    to pass non-overlapping features straight through and difference only
+    against intersecting erase geometries.
+    """
+
+    def __init__(
+        self,
+        input_type: str,
+        geom_col: str,
+        keep_geom_type: bool | str | None,
+        on_error: ErrorPolicy,
+    ) -> None:
+        self.input_type = input_type
+        self.geom_col = geom_col
+        self.keep_geom_type = keep_geom_type
+        self.on_error = on_error
+
+    def __call__(self, batch: Any, erase_geoms: list[Any]) -> Any:
+        if not erase_geoms:
+            return batch.copy() if self.input_type == "geopandas" else list(batch)
+
+        if self.input_type == "geopandas":
+            return self._erase_geodataframe(batch, erase_geoms)
+        return self._erase_sequence(batch, erase_geoms)
+
+    @staticmethod
+    def _build_index(erase_geoms: list[Any]) -> tuple[Any, Any]:
+        import shapely
+
+        if len(erase_geoms) == 1:
+            single = erase_geoms[0]
+            if hasattr(shapely, "prepare"):
+                shapely.prepare(single)
+            return None, single
+        from shapely.strtree import STRtree
+
+        return STRtree(erase_geoms), None
+
+    def _erase_single(
+        self,
+        geom: Any,
+        erase_geoms: list[Any],
+        tree: Any,
+        single_erase: Any,
+    ) -> Any:
+        if geom is None or geom.is_empty:
+            return None
+
+        try:
+            if single_erase is not None:
+                if not single_erase.intersects(geom):
+                    return geom
+                erased = geom.difference(single_erase)
+            else:
+                candidate_indices = tree.query(geom, predicate="intersects")
+                if len(candidate_indices) == 0:
+                    return geom
+                if len(candidate_indices) == 1:
+                    target = erase_geoms[int(candidate_indices[0])]
+                else:
+                    target = union_geometries(
+                        [erase_geoms[int(i)] for i in candidate_indices]
+                    )
+                erased = geom.difference(target)
+        except Exception as exc:
+            if self.on_error == "raise":
+                raise
+            if self.on_error == "warn":
+                warnings.warn(
+                    f"Skipping geometry during pairwise_erase due to error: {exc}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            return None
+
+        if erased is None or erased.is_empty:
+            return None
+
+        if self.keep_geom_type:
+            target_group = (
+                self.keep_geom_type
+                if isinstance(self.keep_geom_type, str)
+                else geom_dimension_group(geom)
+            )
+            erased = filter_geometry_by_type(erased, target_group)
+
+        return erased
+
+    def _erase_geodataframe(self, batch: Any, erase_geoms: list[Any]) -> Any:
+        tree, single_erase = self._build_index(erase_geoms)
+        keep_mask: list[bool] = []
+        new_geoms: list[Any] = []
+
+        for geom in batch[self.geom_col]:
+            erased = self._erase_single(geom, erase_geoms, tree, single_erase)
+            if erased is not None and not erased.is_empty:
+                keep_mask.append(True)
+                new_geoms.append(erased)
+            else:
+                keep_mask.append(False)
+
+        if not new_geoms:
+            return empty_geodataframe_like(batch)
+
+        out = batch.loc[keep_mask].copy()
+        out[self.geom_col] = new_geoms
+        return out
+
+    def _erase_sequence(self, batch: Any, erase_geoms: list[Any]) -> list[Any]:
+        if self.input_type == "generic":
+            erase_target = (
+                erase_geoms[0]
+                if len(erase_geoms) == 1
+                else union_geometries(erase_geoms)
+            )
+            erased_items: list[Any] = []
+            for item in batch:
+                try:
+                    res = item.difference(erase_target)
+                except AttributeError as exc:
+                    raise ValueError(
+                        "Cannot erase features: items must support .difference() "
+                        "or be a GeoDataFrame."
+                    ) from exc
+                if not getattr(res, "is_empty", False):
+                    erased_items.append(res)
+            return erased_items
+
+        tree, single_erase = self._build_index(erase_geoms)
+        results: list[Any] = []
+        for geom in batch:
+            erased = self._erase_single(geom, erase_geoms, tree, single_erase)
+            if erased is not None and not erased.is_empty:
+                results.append(erased)
+        return results
 
 
 def pairwise_erase(
     input_features: Any,
     erase_features: Any,
-    config: Optional[ParallelConfig] = None
+    config: ParallelConfig | None = None,
+    keep_geom_type: bool | str | None = False,
+    on_error: ErrorPolicy = "raise",
+    progress_callback: ProgressCallback | None = None,
 ) -> Any:
     """
-    Remove portions of input features that overlap with erase features using parallel processing.
-    
-    This function mimics ESRI's Pairwise Erase tool, dividing the input
-    features into batches and erasing them in parallel across multiple
-    CPU cores for improved performance on large datasets.
-    
+    Remove portions of input features overlapping erase features using parallel processing.
+
+    Uses ``STRtree`` spatial indexing so features disjoint from all erase
+    geometries are preserved without geometry difference calls.
+
     Parameters
     ----------
-    input_features : Any
-        Input features to erase from. Can be:
-        - GeoDataFrame (geopandas)
-        - List of geometries (shapely)
-    erase_features : Any
-        Features defining areas to erase. Can be:
-        - GeoDataFrame (geopandas)
-        - Single geometry (shapely)
-        - List of geometries (shapely)
+    input_features : GeoDataFrame or Sequence[BaseGeometry]
+        Input features to erase from.
+    erase_features : GeoDataFrame, GeoSeries, BaseGeometry, or Sequence[BaseGeometry]
+        Features defining areas to erase.
     config : ParallelConfig, optional
-        Configuration for parallel processing. If None, uses all available cores.
-    
+        Parallel processing configuration.
+    keep_geom_type : bool or {'point', 'line', 'polygon'}, default False
+        If True, retain only output geometry components matching each input
+        feature's original dimension. Can also be an explicit type group string.
+    on_error : {'raise', 'warn', 'ignore'}, default 'raise'
+        How to handle geometry/topology exceptions during erasing.
+    progress_callback : Callable[[int, int], None], optional
+        Optional callback ``(completed_batches, total_batches)``.
+
     Returns
     -------
-    Any
-        Erased features. Type matches input type when possible.
-        - GeoDataFrame input returns GeoDataFrame
-        - List input returns list
-    
-    Examples
-    --------
-    >>> import geopandas as gpd
-    >>> from shapely.geometry import box
-    >>> gdf = gpd.GeoDataFrame(geometry=[box(0,0,3,3)])
-    >>> erase_geom = box(1, 1, 2, 2)
-    >>> erased = pairwise_erase(gdf, erase_geom)
-    
-    >>> # Use specific number of processes
-    >>> config = ParallelConfig(factor=4)
-    >>> erased = pairwise_erase(gdf, erase_geom, config=config)
+    GeoDataFrame or list
+        Erased features matching the input container type.
     """
-    # Initialize processor
     processor = PairwiseProcessor(config)
-    
-    # Detect input type
     input_type = detect_input_type(input_features)
-    
-    # Get erase geometry union
-    erase_geom = _get_erase_geometry(erase_features)
-    
-    # Define erase operation for a batch
-    def erase_batch(batch):
+
+    if input_type == "geopandas":
+        validate_crs_match(input_features, erase_features, "pairwise_erase")
+        geom_col = get_geometry_column(input_features)
+        if len(input_features) == 0:
+            return empty_geodataframe_like(input_features)
+    else:
+        geom_col = "geometry"
+
+    erase_geoms = extract_geometries(erase_features)
+    if not erase_geoms:
         if input_type == "geopandas":
-            # GeoDataFrame batch
-            import geopandas as gpd
-            batch_copy = batch.copy()
-            # Erase geometries (difference operation)
-            batch_copy['geometry'] = batch_copy.geometry.difference(erase_geom)
-            # Remove empty geometries
-            batch_copy = batch_copy[~batch_copy.geometry.is_empty]
-            return batch_copy
-        elif input_type == "shapely_list":
-            # List of shapely geometries
-            erased = []
-            for geom in batch:
-                try:
-                    result = geom.difference(erase_geom)
-                    if not result.is_empty:
-                        erased.append(result)
-                except Exception:
-                    # Skip geometries that can't be erased
-                    pass
-            return erased
-        else:
-            # Generic case - try to erase each item
-            try:
-                erased = []
-                for item in batch:
-                    result = item.difference(erase_geom)
-                    if not result.is_empty:
-                        erased.append(result)
-                return erased
-            except AttributeError:
-                raise ValueError(
-                    f"Cannot erase features of type {type(input_features)}. "
-                    "Features must support .difference() method or be a GeoDataFrame."
-                )
-    
-    # Define merge function
-    def merge_results(results):
-        if input_type == "geopandas":
-            return merge_geodataframe_results(results)
-        elif input_type in ["shapely_list", "generic"]:
-            return merge_list_results(results)
-        return results
-    
-    # Process features in parallel
-    result = processor.process_features(
-        features=input_features,
-        operation=erase_batch,
-        merge_function=merge_results
+            return input_features.copy()
+        return list(input_features)
+
+    worker = _EraseBatchWorker(
+        input_type=input_type,
+        geom_col=geom_col,
+        keep_geom_type=keep_geom_type,
+        on_error=on_error,
     )
-    
-    return result
+
+    results = processor.process_pairwise(
+        features1=input_features,
+        features2=erase_geoms,
+        operation=worker,
+        progress_callback=progress_callback,
+    )
+
+    if input_type == "geopandas":
+        return merge_geodataframe_results(results, template=input_features)
+    return merge_list_results(results)
 
 
-def _get_erase_geometry(erase_features):
-    """
-    Extract or create a unified erase geometry.
-    
-    Parameters
-    ----------
-    erase_features : Any
-        Erase features (GeoDataFrame, geometry, or list)
-    
-    Returns
-    -------
-    Geometry
-        Unified erase geometry
-    """
-    # Check if it's a GeoDataFrame
-    if hasattr(erase_features, 'geometry') and hasattr(erase_features.geometry, 'unary_union'):
-        return erase_features.geometry.unary_union
-    
-    # Check if it's a list/iterable of geometries
-    if hasattr(erase_features, '__iter__') and not hasattr(erase_features, 'geom_type'):
-        try:
-            from shapely.ops import unary_union
-            return unary_union(list(erase_features))
-        except Exception:
-            pass
-    
-    # Assume it's a single geometry
-    return erase_features
+def _get_erase_geometry(erase_features: Any) -> Any:
+    """Backward-compatible helper returning a unified erase geometry."""
+    geoms = extract_geometries(erase_features)
+    if len(geoms) == 1:
+        return geoms[0]
+    return union_geometries(geoms)

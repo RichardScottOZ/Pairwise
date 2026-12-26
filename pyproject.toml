@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pairwise"
+version = "0.2.0"
+description = "Open-source parallel geospatial processing library inspired by ESRI pairwise tools"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "Pairwise Contributors" },
+]
+keywords = ["gis", "geospatial", "geopandas", "shapely", "parallel", "pairwise", "spatial"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: GIS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+geo = [
+    "geopandas>=1.0.0",
+    "shapely>=2.0.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.6.0",
+    "mypy>=1.10",
+]
+
+[project.urls]
+Homepage = "https://github.com/RichardScottOZ/Pairwise"
+Repository = "https://github.com/RichardScottOZ/Pairwise"
+Issues = "https://github.com/RichardScottOZ/Pairwise/issues"
+
+[tool.setuptools.packages.find]
+include = ["pairwise*"]
+
+[tool.setuptools.package-data]
+pairwise = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_ignores = true
+warn_redundant_casts = true
+ignore_missing_imports = true
