@@ -1,186 +1,195 @@
 """
 Verification script to confirm all pairwise operations are working.
 
-This script can be run without geospatial libraries installed to verify
-the basic imports and module structure.
+Can be run with or without geospatial libraries installed.
 """
+
+import multiprocessing
+import sys
+
 
 def verify_imports():
     """Verify all modules can be imported."""
     print("Verifying imports...")
-    
+
     try:
-        from pairwise import (
+        from pairwise import (  # noqa: F401
             PairwiseProcessor,
             ParallelConfig,
             pairwise_buffer,
             pairwise_clip,
             pairwise_dissolve,
             pairwise_erase,
+            pairwise_integrate,
             pairwise_intersect,
-            pairwise_integrate
+            pairwise_simplify,
+            pairwise_spatial_join,
+            pairwise_symmetric_difference,
+            pairwise_union,
         )
-        print("✓ All imports successful")
+
+        print("OK: All imports successful")
         return True
-    except ImportError as e:
-        print(f"✗ Import failed: {e}")
+    except ImportError as exc:
+        print(f"FAIL: Import failed: {exc}")
         return False
 
 
 def verify_exports():
-    """Verify __all__ exports are correct."""
+    """Verify __all__ exports are complete."""
     print("\nVerifying exports...")
-    
+
     import pairwise
-    expected = [
-        'PairwiseProcessor',
-        'pairwise_buffer',
-        'pairwise_clip',
-        'pairwise_dissolve',
-        'pairwise_erase',
-        'pairwise_intersect',
-        'pairwise_integrate',
-        'ParallelConfig'
-    ]
-    
-    actual = pairwise.__all__
-    
-    if set(expected) == set(actual):
-        print(f"✓ All {len(expected)} functions exported correctly")
+
+    expected = {
+        "PairwiseProcessor",
+        "ParallelConfig",
+        "pairwise_buffer",
+        "pairwise_clip",
+        "pairwise_dissolve",
+        "pairwise_erase",
+        "pairwise_integrate",
+        "pairwise_intersect",
+        "pairwise_simplify",
+        "pairwise_spatial_join",
+        "pairwise_symmetric_difference",
+        "pairwise_union",
+    }
+
+    actual = set(pairwise.__all__)
+    if expected == actual:
+        print(f"OK: All {len(expected)} public symbols exported correctly")
         return True
-    else:
-        missing = set(expected) - set(actual)
-        extra = set(actual) - set(expected)
-        if missing:
-            print(f"✗ Missing exports: {missing}")
-        if extra:
-            print(f"✗ Unexpected exports: {extra}")
-        return False
+
+    missing = expected - actual
+    extra = actual - expected
+    if missing:
+        print(f"FAIL: Missing exports: {missing}")
+    if extra:
+        print(f"FAIL: Unexpected exports: {extra}")
+    return False
 
 
 def verify_config():
-    """Verify ParallelConfig works."""
+    """Verify ParallelConfig options."""
     print("\nVerifying ParallelConfig...")
-    
+
     from pairwise import ParallelConfig
-    import multiprocessing
-    
+
     try:
-        # Test different configurations
-        config1 = ParallelConfig()
-        config2 = ParallelConfig(factor=4)
-        config3 = ParallelConfig(factor=0.5)
-        config4 = ParallelConfig(factor="75%")
-        
         max_cores = multiprocessing.cpu_count()
-        
-        assert config1.num_processes > 0
-        assert config2.num_processes == min(4, max_cores)  # Capped at max_cores
-        assert config3.num_processes > 0
-        assert config4.num_processes > 0
-        
-        print("✓ ParallelConfig working correctly")
+        assert ParallelConfig().num_processes == max_cores
+        assert ParallelConfig(factor=0).num_processes == 1
+        assert ParallelConfig(factor=4).num_processes == min(4, max_cores)
+        assert ParallelConfig(factor=0.5).num_processes >= 1
+        assert ParallelConfig(factor="75%").num_processes >= 1
+        assert ParallelConfig(backend="threads").resolved_backend == "threads"
+        assert ParallelConfig(backend="processes").resolved_backend == "processes"
+        print("OK: ParallelConfig working correctly")
         return True
-    except Exception as e:
-        print(f"✗ ParallelConfig failed: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception as exc:
+        print(f"FAIL: ParallelConfig failed: {exc}")
         return False
 
 
 def verify_processor():
-    """Verify PairwiseProcessor works."""
+    """Verify PairwiseProcessor initialization."""
     print("\nVerifying PairwiseProcessor...")
-    
+
     from pairwise import PairwiseProcessor, ParallelConfig
-    
+
     try:
-        # Test processor initialization
         processor = PairwiseProcessor()
         assert processor.config is not None
-        
+
         processor2 = PairwiseProcessor(ParallelConfig(factor=2))
-        assert processor2.config.num_processes == 2
-        
-        print("✓ PairwiseProcessor working correctly")
+        assert processor2.config.num_processes == min(2, multiprocessing.cpu_count())
+        print("OK: PairwiseProcessor working correctly")
         return True
-    except Exception as e:
-        print(f"✗ PairwiseProcessor failed: {e}")
+    except Exception as exc:
+        print(f"FAIL: PairwiseProcessor failed: {exc}")
         return False
 
 
 def verify_geospatial():
-    """Verify geospatial operations if libraries available."""
+    """Verify geospatial operations if geopandas and shapely are installed."""
     print("\nVerifying geospatial operations...")
-    
+
     try:
         import geopandas as gpd
-        from shapely.geometry import Point, box
-        
-        from pairwise import pairwise_buffer, pairwise_clip
-        
-        # Test basic buffer
-        gdf = gpd.GeoDataFrame(geometry=[Point(0, 0), Point(1, 1)])
-        buffered = pairwise_buffer(gdf, distance=1.0)
-        
-        assert len(buffered) == 2
-        assert all(buffered.geometry.is_valid)
-        
-        # Test basic clip
-        features = gpd.GeoDataFrame(geometry=[box(0, 0, 3, 3)])
-        clip_geom = box(0, 0, 2, 2)
-        clipped = pairwise_clip(features, clip_geom)
-        
-        assert len(clipped) > 0
-        assert all(clipped.geometry.is_valid)
-        
-        print("✓ Geospatial operations working correctly")
+        from shapely.geometry import LineString, Point, box
+
+        from pairwise import (
+            ParallelConfig,
+            pairwise_buffer,
+            pairwise_clip,
+            pairwise_dissolve,
+            pairwise_erase,
+            pairwise_integrate,
+            pairwise_intersect,
+            pairwise_simplify,
+            pairwise_spatial_join,
+            pairwise_symmetric_difference,
+            pairwise_union,
+        )
+
+        cfg = ParallelConfig(factor=2, min_features=1)
+
+        pts = gpd.GeoDataFrame({"d": [0.5, 1.0]}, geometry=[Point(0, 0), Point(3, 0)])
+        buffered = pairwise_buffer(pts, distance="d", config=cfg)
+        assert len(buffered) == 2 and all(buffered.geometry.is_valid)
+
+        g1 = gpd.GeoDataFrame({"a": [1]}, geometry=[box(0, 0, 2, 2)])
+        g2 = gpd.GeoDataFrame({"b": [2]}, geometry=[box(1, 1, 3, 3)])
+
+        assert len(pairwise_clip(g1, g2, config=cfg)) == 1
+        assert len(pairwise_erase(g1, g2, config=cfg)) == 1
+        assert len(pairwise_intersect(g1, g2, config=cfg)) == 1
+        assert len(pairwise_union(g1, g2, config=cfg)) == 3
+        assert len(pairwise_symmetric_difference(g1, g2, config=cfg)) == 2
+        assert len(pairwise_spatial_join(g1, g2, config=cfg)) == 1
+        assert len(pairwise_dissolve(g1, config=cfg)) == 1
+        assert len(pairwise_simplify(g1, tolerance=0.01, config=cfg)) == 1
+
+        lines = gpd.GeoDataFrame(
+            geometry=[LineString([(0, 0), (1, 0)]), LineString([(1.001, 0), (2, 0)])]
+        )
+        integrated = pairwise_integrate(lines, tolerance=0.01, config=cfg)
+        assert integrated.geometry.iloc[0].distance(integrated.geometry.iloc[1]) == 0.0
+
+        print("OK: All 10 geospatial operations working correctly")
         return True
     except ImportError:
-        print("⊘ Geospatial libraries not available (this is OK)")
+        print("SKIP: Geospatial libraries not installed (core-only mode OK)")
         return True
-    except Exception as e:
-        print(f"✗ Geospatial operations failed: {e}")
+    except Exception as exc:
+        print(f"FAIL: Geospatial operations failed: {exc}")
         return False
 
 
 def main():
-    """Run all verification checks."""
     print("=" * 60)
     print("Pairwise Library Verification")
     print("=" * 60)
-    
-    results = []
-    
-    results.append(("Imports", verify_imports()))
-    results.append(("Exports", verify_exports()))
-    results.append(("Config", verify_config()))
-    results.append(("Processor", verify_processor()))
-    results.append(("Geospatial", verify_geospatial()))
-    
+
+    checks = [
+        ("Imports", verify_imports()),
+        ("Exports", verify_exports()),
+        ("Config", verify_config()),
+        ("Processor", verify_processor()),
+        ("Geospatial", verify_geospatial()),
+    ]
+
     print("\n" + "=" * 60)
     print("Verification Summary")
     print("=" * 60)
-    
-    for name, passed in results:
-        status = "✓ PASS" if passed else "✗ FAIL"
-        print(f"{name:.<30} {status}")
-    
-    all_passed = all(passed for _, passed in results)
-    
+    for name, passed in checks:
+        print(f"{name:.<30} {'PASS' if passed else 'FAIL'}")
+
+    all_passed = all(passed for _, passed in checks)
     print("=" * 60)
-    if all_passed:
-        print("✓ All verification checks passed!")
-        print("The Pairwise library is ready to use.")
-    else:
-        print("✗ Some verification checks failed.")
-        print("Please review the errors above.")
-    print("=" * 60)
-    
     return all_passed
 
 
 if __name__ == "__main__":
-    import sys
-    success = main()
-    sys.exit(0 if success else 1)
+    sys.exit(0 if main() else 1)

@@ -2,314 +2,138 @@
 
 **Open-source parallel geospatial processing library**
 
-Reverse-engineered from ESRI's pairwise functionality for open use.
-
-## Overview
-
-Pairwise is a Python library that provides parallel processing capabilities for geospatial operations. Inspired by ESRI ArcGIS Pro's pairwise tools, this library enables efficient processing of large geospatial datasets by distributing work across multiple CPU cores.
+Inspired by ESRI ArcGIS Pro's pairwise toolset, Pairwise accelerates common vector GIS operations across CPU cores using `STRtree` spatial indexing, Shapely 2.x, and configurable thread or process pools.
 
 ## Key Features
 
-- **Parallel Processing**: Automatically divides work across available CPU cores
-- **Flexible Configuration**: Control the number of processes used (all cores, specific count, or percentage)
-- **Multiple Operations**: Support for all major ESRI pairwise tools
-  - **Buffer**: Create buffer zones around features
-  - **Clip**: Extract features within a boundary
-  - **Dissolve**: Aggregate features by attributes
-  - **Erase**: Remove overlapping portions
-  - **Intersect**: Compute geometric intersections
-  - **Integrate**: Snap vertices within tolerance
-- **Multiple Input Types**: Works with GeoDataFrame, Shapely geometries, and more
-- **Extensible Architecture**: Core processing engine can be used for various geospatial operations
-- **ESRI-Compatible API**: Similar interface to ESRI's pairwise tools for easy migration
+- **10 Parallel Geospatial Operations**:
+  - `pairwise_buffer` — scalar, column-based, or per-feature buffers with optional dissolve and single-sided buffers
+  - `pairwise_clip` — `STRtree`-indexed clipping with optional `keep_geom_type`
+  - `pairwise_dissolve` — two-stage parallel dissolve by attributes or globally, with `split_multipart`
+  - `pairwise_erase` — `STRtree`-indexed difference passing disjoint features straight through
+  - `pairwise_intersect` — `STRtree`-indexed pairwise and self-intersection without duplicates
+  - `pairwise_integrate` — symmetric XY vertex clustering (`STRtree` + union-find)
+  - `pairwise_union` — full geometric union overlay
+  - `pairwise_symmetric_difference` — XOR overlay between two layers
+  - `pairwise_spatial_join` — parallel `STRtree` spatial joins (`intersects`, `within`, `contains`, `dwithin`, etc.)
+  - `pairwise_simplify` — parallel topology-preserving geometry simplification
+- **Zero Required Core Dependencies**: Core `PairwiseProcessor` and `ParallelConfig` use only the Python standard library; `geopandas` and `shapely` are optional extras.
+- **Threads or Processes**: Defaults to `ThreadPoolExecutor` (fast startup, no pickle overhead, ideal for GEOS C operations that release the GIL), with full picklable `multiprocessing.Pool` support (`backend="processes"`).
+- **CRS & Schema Safe**: Validates CRS alignment on binary overlays, warns on geographic CRSs for distance operations, and preserves CRS, custom geometry columns, and schemas even on empty results.
+- **Progress Reporting**: Optional `progress_callback(completed, total)` on every operation.
 
 ## Installation
 
 ```bash
-pip install -r requirements.txt
+# Core parallel engine only (zero external dependencies)
+pip install -e .
+
+# With geospatial support (GeoPandas >= 1.0, Shapely >= 2.0)
+pip install -e ".[geo]"
+
+# Full development environment (pytest, coverage, ruff, mypy)
+pip install -e ".[geo,dev]"
 ```
 
 ## Quick Start
 
-### Basic Operations
-
-#### Buffer Operation
-
 ```python
-from pairwise import pairwise_buffer
 import geopandas as gpd
-from shapely.geometry import Point
-
-# Create some sample data
-gdf = gpd.GeoDataFrame(
-    geometry=[Point(0, 0), Point(1, 1), Point(2, 2)]
+from shapely.geometry import LineString, Point, box
+from pairwise import (
+    ParallelConfig,
+    pairwise_buffer,
+    pairwise_clip,
+    pairwise_dissolve,
+    pairwise_erase,
+    pairwise_integrate,
+    pairwise_intersect,
+    pairwise_simplify,
+    pairwise_spatial_join,
+    pairwise_symmetric_difference,
+    pairwise_union,
 )
 
-# Buffer with automatic parallel processing
-buffered = pairwise_buffer(gdf, distance=1.0)
+# Configure parallelism (threads by default; backend="processes" also supported)
+config = ParallelConfig(factor="75%", backend="threads")
+
+points = gpd.GeoDataFrame(
+    {"radius": [0.5, 1.0, 1.5]},
+    geometry=[Point(0, 0), Point(2, 2), Point(4, 4)],
+    crs="EPSG:3857",
+)
+
+# Per-feature buffer distance from a column
+buffered = pairwise_buffer(points, distance="radius", config=config)
+
+# Clip keeping only polygon outputs
+clipped = pairwise_clip(buffered, box(0, 0, 4, 4), config=config, keep_geom_type=True)
+
+# Erase overlapping areas
+erased = pairwise_erase(clipped, box(1, 1, 2, 2), config=config)
+
+# Dissolve, intersect, union, symmetric difference, spatial join, simplify, integrate
+dissolved = pairwise_dissolve(erased, split_multipart=True, config=config)
+simplified = pairwise_simplify(dissolved, tolerance=0.05, config=config)
 ```
 
-#### Clip Operation
+## Configuration (`ParallelConfig`)
 
 ```python
-from pairwise import pairwise_clip
-from shapely.geometry import box
+from pairwise import ParallelConfig
 
-# Clip features to a boundary
-clip_boundary = box(0, 0, 2, 2)
-clipped = pairwise_clip(gdf, clip_boundary)
+ParallelConfig()                                      # All cores, threads backend
+ParallelConfig(factor=4)                              # 4 workers
+ParallelConfig(factor=0)                              # Single-process (ESRI convention)
+ParallelConfig(factor=0.5)                            # 50% of cores
+ParallelConfig(factor="75%", backend="processes")     # 75% of cores with multiprocessing
+ParallelConfig(factor=4, min_features=500)            # Sequential fallback below 500 features
 ```
 
-#### Dissolve Operation
+## Custom Operations (`PairwiseProcessor`)
 
 ```python
-from pairwise import pairwise_dissolve
-
-# Create features with categories
-gdf = gpd.GeoDataFrame({
-    'category': ['A', 'A', 'B'],
-    'geometry': [box(0,0,1,1), box(1,0,2,1), box(0,1,1,2)]
-})
-
-# Dissolve by category
-dissolved = pairwise_dissolve(gdf, by='category')
-```
-
-#### Intersect Operation
-
-```python
-from pairwise import pairwise_intersect
-
-# Find intersections between two feature sets
-gdf1 = gpd.GeoDataFrame(geometry=[box(0,0,2,2)])
-gdf2 = gpd.GeoDataFrame(geometry=[box(1,1,3,3)])
-intersections = pairwise_intersect(gdf1, gdf2)
-```
-
-#### Erase Operation
-
-```python
-from pairwise import pairwise_erase
-
-# Remove portions that overlap with erase features
-erase_area = box(0.5, 0.5, 1.5, 1.5)
-erased = pairwise_erase(gdf, erase_area)
-```
-
-#### Integrate Operation
-
-```python
-from pairwise import pairwise_integrate
-from shapely.geometry import LineString
-
-# Snap vertices within tolerance
-lines = gpd.GeoDataFrame(geometry=[
-    LineString([(0, 0), (1, 0)]),
-    LineString([(1.001, 0), (2, 0)])
-])
-integrated = pairwise_integrate(lines, tolerance=0.01)
-```
-
-### Configure Parallel Processing
-
-```python
-from pairwise import pairwise_buffer, ParallelConfig
-
-# Use specific number of processes
-config = ParallelConfig(factor=4)
-buffered = pairwise_buffer(gdf, distance=1.0, config=config)
-
-# Use 50% of available cores
-config = ParallelConfig(factor=0.5)
-buffered = pairwise_buffer(gdf, distance=1.0, config=config)
-
-# Use percentage as string
-config = ParallelConfig(factor="75%")
-buffered = pairwise_buffer(gdf, distance=1.0, config=config)
-```
-
-### Advanced Usage with Core Processor
-
-```python
+import pandas as pd
 from pairwise import PairwiseProcessor, ParallelConfig
-import geopandas as gpd
 
-# Initialize processor
-config = ParallelConfig(factor=4)
-processor = PairwiseProcessor(config)
+def add_area(batch):
+    out = batch.copy()
+    out["area"] = out.geometry.area
+    return out
 
-# Define custom operation
-def custom_operation(batch):
-    # Your custom processing logic here
-    return batch.buffer(1.0)
-
-# Process in parallel
-results = processor.process_features(
+processor = PairwiseProcessor(ParallelConfig(factor=4))
+result = processor.process_features(
     features=gdf,
-    operation=custom_operation,
-    merge_function=lambda results: pd.concat(results)
+    operation=add_area,
+    merge_function=lambda parts: pd.concat(parts, ignore_index=True),
+    progress_callback=lambda done, total: print(f"{done}/{total} batches"),
 )
 ```
 
-## How It Works
+> **Note**: When using `backend="processes"`, define `operation` at module level (or as a top-level callable class) so it is picklable.
 
-The library implements ESRI's pairwise parallel processing pattern:
+## Examples & Benchmarks
 
-1. **Batch Division**: Input features are divided into batches
-2. **Parallel Processing**: Each batch is processed on a separate CPU core
-3. **Result Merging**: Results from all batches are combined
+- [`examples/simple_example.py`](examples/simple_example.py) — core engine with zero geospatial dependencies
+- [`examples/basic_buffer.py`](examples/basic_buffer.py) — buffer timing comparisons
+- [`examples/all_operations.py`](examples/all_operations.py) — walkthrough of all 10 geospatial operations
+- [`examples/advanced_usage.py`](examples/advanced_usage.py) — custom operations with `PairwiseProcessor`
+- [`examples/performance_comparison.py`](examples/performance_comparison.py) — single-thread vs threads vs processes vs native GeoPandas benchmarks
 
-This approach provides significant performance improvements for large datasets, especially on multi-core systems.
+## Running Tests
 
-## Comparison to ESRI Pairwise Tools
-
-| Feature | ESRI Pairwise | This Library |
-|---------|---------------|--------------|
-| Parallel Processing | ✓ | ✓ |
-| Buffer Operations | ✓ | ✓ |
-| Clip Operations | ✓ | ✓ |
-| Dissolve Operations | ✓ | ✓ |
-| Erase Operations | ✓ | ✓ |
-| Intersect Operations | ✓ | ✓ |
-| Integrate Operations | ✓ | ✓ |
-| Configurable CPU Usage | ✓ | ✓ |
-| Open Source | ✗ | ✓ |
-| Python API | Limited | Full |
-| Works with GeoPandas | Via Conversion | Native |
-
-## Performance
-
-Performance improvements depend on:
-- Dataset size (larger datasets benefit more)
-- Number of CPU cores available
-- Complexity of geometric operations
-- System memory
-
-Typical performance improvements: 2-8x faster on 4-8 core systems with large datasets (10,000+ features).
+```bash
+pytest --cov=pairwise -v
+ruff check pairwise tests examples verify.py
+mypy pairwise
+python verify.py
+```
 
 ## Requirements
 
-- Python 3.7+
-- numpy
-- (Optional) geopandas - for GeoDataFrame support
-- (Optional) shapely - for geometry operations
-
-## Examples
-
-See the `examples/` directory for more detailed examples:
-- `basic_buffer.py` - Simple buffer operations
-- `advanced_usage.py` - Custom operations with core processor
-- `performance_comparison.py` - Performance benchmarks
-
-## API Reference
-
-### Core Operations
-
-All pairwise operations support parallel processing with configurable CPU usage.
-
-#### `pairwise_buffer(features, distance, config=None, dissolve=False, **kwargs)`
-
-Create buffer polygons using parallel processing.
-
-**Parameters:**
-- `features`: Input features (GeoDataFrame, list of geometries, etc.)
-- `distance`: Buffer distance in coordinate system units
-- `config`: ParallelConfig object for controlling parallelism
-- `dissolve`: Whether to dissolve overlapping buffers
-- `**kwargs`: Additional arguments passed to buffer operation
-
-**Returns:** Buffered features (same type as input)
-
-#### `pairwise_clip(input_features, clip_features, config=None)`
-
-Extract features that fall within clip boundary using parallel processing.
-
-**Parameters:**
-- `input_features`: Features to clip
-- `clip_features`: Clip boundary (GeoDataFrame, geometry, or list)
-- `config`: ParallelConfig object
-
-**Returns:** Clipped features
-
-#### `pairwise_dissolve(features, by=None, aggfunc='first', config=None)`
-
-Aggregate features based on attributes using parallel processing.
-
-**Parameters:**
-- `features`: Features to dissolve
-- `by`: Field name(s) to dissolve by (None = dissolve all)
-- `aggfunc`: Aggregation function for attributes
-- `config`: ParallelConfig object
-
-**Returns:** Dissolved features
-
-#### `pairwise_erase(input_features, erase_features, config=None)`
-
-Remove portions that overlap with erase features using parallel processing.
-
-**Parameters:**
-- `input_features`: Features to erase from
-- `erase_features`: Features defining areas to erase
-- `config`: ParallelConfig object
-
-**Returns:** Erased features
-
-#### `pairwise_intersect(input_features, intersect_features=None, config=None)`
-
-Compute geometric intersections using parallel processing.
-
-**Parameters:**
-- `input_features`: First feature set
-- `intersect_features`: Second feature set (None = self-intersect)
-- `config`: ParallelConfig object
-
-**Returns:** Intersection results
-
-#### `pairwise_integrate(features, tolerance, config=None)`
-
-Adjust vertices within tolerance for alignment using parallel processing.
-
-**Parameters:**
-- `features`: Features to integrate
-- `tolerance`: Distance tolerance for snapping vertices
-- `config`: ParallelConfig object
-
-**Returns:** Integrated features with adjusted vertices
-
-### `ParallelConfig(factor=None)`
-
-Configuration for parallel processing.
-
-**Parameters:**
-- `factor`: Controls number of processes
-  - `None` or `"auto"`: Use all available cores
-  - `int`: Use exactly this many processes
-  - `float` (0.0-1.0): Use this percentage of cores
-  - `str`: Percentage like "50%" or number
-
-### `PairwiseProcessor(config=None)`
-
-Core parallel processor for custom operations.
-
-**Methods:**
-- `process_features(features, operation, batch_size=None, merge_function=None)`: Process features in parallel batches
-- `process_pairwise(features1, features2, operation, merge_function=None)`: Process pairwise operations between two feature sets
-
-## Contributing
-
-Contributions are welcome! This is an open-source reverse engineering project aimed at providing free alternatives to proprietary GIS tools.
+- Python 3.10+
+- Optional `[geo]`: `geopandas>=1.0.0`, `shapely>=2.0.0`
 
 ## License
 
-MIT License - See LICENSE file for details
-
-## Acknowledgments
-
-This library is inspired by ESRI's ArcGIS Pro pairwise tools, reverse-engineered for open-source use. It is not affiliated with or endorsed by ESRI.
-
-## References
-
-- [ESRI Pairwise Buffer Documentation](https://pro.arcgis.com/en/pro-app/latest/tool-reference/analysis/pairwise-buffer.htm)
-- [ESRI Parallel Processing Factor](https://pro.arcgis.com/en/pro-app/latest/tool-reference/environment-settings/parallel-processing-factor.htm)
-- [GeoPandas Documentation](https://geopandas.org/)
-- [Shapely Documentation](https://shapely.readthedocs.io/)
+MIT License — see [LICENSE](LICENSE) for details.

@@ -1,154 +1,251 @@
 """
 Pairwise clip implementation.
 
-This module provides the pairwise_clip function, similar to ESRI's
-Pairwise Clip tool, which extracts input features that fall within
-clip features using parallel processing.
+Provides ``pairwise_clip``, inspired by ESRI's Pairwise Clip tool,
+extracting input features within clip boundaries using spatial indexing
+and parallel processing.
 """
 
-from typing import Any, Optional
+from __future__ import annotations
+
+import warnings
+from typing import Any, Literal
 
 from .config import ParallelConfig
-from .core import PairwiseProcessor
-from .utils import detect_input_type, merge_geodataframe_results, merge_list_results
+from .core import PairwiseProcessor, ProgressCallback
+from .utils import (
+    detect_input_type,
+    empty_geodataframe_like,
+    extract_geometries,
+    filter_geometry_by_type,
+    geom_dimension_group,
+    get_geometry_column,
+    merge_geodataframe_results,
+    merge_list_results,
+    union_geometries,
+    validate_crs_match,
+)
+
+ErrorPolicy = Literal["raise", "warn", "ignore"]
+
+
+class _ClipBatchWorker:
+    """
+    Picklable batch worker for clip operations using STRtree spatial indexing
+    and prepared geometries.
+    """
+
+    def __init__(
+        self,
+        input_type: str,
+        geom_col: str,
+        keep_geom_type: bool | str | None,
+        on_error: ErrorPolicy,
+    ) -> None:
+        self.input_type = input_type
+        self.geom_col = geom_col
+        self.keep_geom_type = keep_geom_type
+        self.on_error = on_error
+
+    def __call__(self, batch: Any, clip_geoms: list[Any]) -> Any:
+        if not clip_geoms:
+            if self.input_type == "geopandas":
+                return empty_geodataframe_like(batch)
+            return []
+
+        if self.input_type == "geopandas":
+            return self._clip_geodataframe(batch, clip_geoms)
+        return self._clip_sequence(batch, clip_geoms)
+
+    def _clip_single(
+        self,
+        geom: Any,
+        clip_geoms: list[Any],
+        tree: Any,
+        single_clip: Any,
+    ) -> Any:
+        if geom is None or geom.is_empty:
+            return None
+
+        try:
+            if single_clip is not None:
+                if not single_clip.intersects(geom):
+                    return None
+                clipped = geom.intersection(single_clip)
+            else:
+                candidate_indices = tree.query(geom, predicate="intersects")
+                if len(candidate_indices) == 0:
+                    return None
+                if len(candidate_indices) == 1:
+                    target = clip_geoms[int(candidate_indices[0])]
+                else:
+                    target = union_geometries(
+                        [clip_geoms[int(i)] for i in candidate_indices]
+                    )
+                clipped = geom.intersection(target)
+        except Exception as exc:
+            if self.on_error == "raise":
+                raise
+            if self.on_error == "warn":
+                warnings.warn(
+                    f"Skipping geometry during pairwise_clip due to error: {exc}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            return None
+
+        if clipped is None or clipped.is_empty:
+            return None
+
+        if self.keep_geom_type:
+            target_group = (
+                self.keep_geom_type
+                if isinstance(self.keep_geom_type, str)
+                else geom_dimension_group(geom)
+            )
+            clipped = filter_geometry_by_type(clipped, target_group)
+
+        return clipped
+
+    @staticmethod
+    def _build_index(clip_geoms: list[Any]) -> tuple[Any, Any]:
+        import shapely
+
+        if len(clip_geoms) == 1:
+            single = clip_geoms[0]
+            if hasattr(shapely, "prepare"):
+                shapely.prepare(single)
+            return None, single
+        from shapely.strtree import STRtree
+
+        return STRtree(clip_geoms), None
+
+    def _clip_geodataframe(self, batch: Any, clip_geoms: list[Any]) -> Any:
+        tree, single_clip = self._build_index(clip_geoms)
+        keep_mask: list[bool] = []
+        new_geoms: list[Any] = []
+
+        for geom in batch[self.geom_col]:
+            clipped = self._clip_single(geom, clip_geoms, tree, single_clip)
+            if clipped is not None and not clipped.is_empty:
+                keep_mask.append(True)
+                new_geoms.append(clipped)
+            else:
+                keep_mask.append(False)
+
+        if not new_geoms:
+            return empty_geodataframe_like(batch)
+
+        out = batch.loc[keep_mask].copy()
+        out[self.geom_col] = new_geoms
+        return out
+
+    def _clip_sequence(self, batch: Any, clip_geoms: list[Any]) -> list[Any]:
+        if self.input_type == "generic":
+            # Generic objects with .intersection()
+            clip_target = (
+                clip_geoms[0]
+                if len(clip_geoms) == 1
+                else union_geometries(clip_geoms)
+            )
+            clipped_items: list[Any] = []
+            for item in batch:
+                try:
+                    res = item.intersection(clip_target)
+                except AttributeError as exc:
+                    raise ValueError(
+                        "Cannot clip features: items must support .intersection() "
+                        "or be a GeoDataFrame."
+                    ) from exc
+                if not getattr(res, "is_empty", False):
+                    clipped_items.append(res)
+            return clipped_items
+
+        tree, single_clip = self._build_index(clip_geoms)
+        results: list[Any] = []
+        for geom in batch:
+            clipped = self._clip_single(geom, clip_geoms, tree, single_clip)
+            if clipped is not None and not clipped.is_empty:
+                results.append(clipped)
+        return results
 
 
 def pairwise_clip(
     input_features: Any,
     clip_features: Any,
-    config: Optional[ParallelConfig] = None
+    config: ParallelConfig | None = None,
+    keep_geom_type: bool | str | None = False,
+    on_error: ErrorPolicy = "raise",
+    progress_callback: ProgressCallback | None = None,
 ) -> Any:
     """
     Extract input features that fall within clip features using parallel processing.
-    
-    This function mimics ESRI's Pairwise Clip tool, dividing the input
-    features into batches and clipping them in parallel across multiple
-    CPU cores for improved performance on large datasets.
-    
+
+    Uses ``STRtree`` spatial indexing (or prepared geometries for a single clip
+    boundary) to skip non-overlapping features and clip only against intersecting
+    clip polygons.
+
     Parameters
     ----------
-    input_features : Any
-        Input features to clip. Can be:
-        - GeoDataFrame (geopandas)
-        - List of geometries (shapely)
-        - Any iterable of geometric features
-    clip_features : Any
-        Features defining the clip boundary. Can be:
-        - GeoDataFrame (geopandas)
-        - Single geometry (shapely)
-        - List of geometries (shapely)
+    input_features : GeoDataFrame or Sequence[BaseGeometry]
+        Input features to clip.
+    clip_features : GeoDataFrame, GeoSeries, BaseGeometry, or Sequence[BaseGeometry]
+        Features defining the clip boundary.
     config : ParallelConfig, optional
-        Configuration for parallel processing. If None, uses all available cores.
-    
+        Parallel processing configuration.
+    keep_geom_type : bool or {'point', 'line', 'polygon'}, default False
+        If True, retain only output geometry components matching each input
+        feature's original dimension (dropping boundary line/point slivers from
+        polygon clips). Can also be an explicit type group string.
+    on_error : {'raise', 'warn', 'ignore'}, default 'raise'
+        How to handle geometry/topology exceptions during clipping.
+    progress_callback : Callable[[int, int], None], optional
+        Optional callback ``(completed_batches, total_batches)``.
+
     Returns
     -------
-    Any
-        Clipped features. Type matches input type when possible.
-        - GeoDataFrame input returns GeoDataFrame
-        - List input returns list
-    
-    Examples
-    --------
-    >>> import geopandas as gpd
-    >>> from shapely.geometry import Point, box
-    >>> gdf = gpd.GeoDataFrame(geometry=[Point(0, 0), Point(5, 5)])
-    >>> clip_geom = box(0, 0, 3, 3)
-    >>> clipped = pairwise_clip(gdf, clip_geom)
-    
-    >>> # Use specific number of processes
-    >>> config = ParallelConfig(factor=4)
-    >>> clipped = pairwise_clip(gdf, clip_geom, config=config)
+    GeoDataFrame or list
+        Clipped features matching the input container type.
     """
-    # Initialize processor
     processor = PairwiseProcessor(config)
-    
-    # Detect input type
     input_type = detect_input_type(input_features)
-    
-    # Get clip geometry union
-    clip_geom = _get_clip_geometry(clip_features)
-    
-    # Define clip operation for a batch
-    def clip_batch(batch):
+
+    if input_type == "geopandas":
+        validate_crs_match(input_features, clip_features, "pairwise_clip")
+        geom_col = get_geometry_column(input_features)
+        if len(input_features) == 0:
+            return empty_geodataframe_like(input_features)
+    else:
+        geom_col = "geometry"
+
+    clip_geoms = extract_geometries(clip_features)
+    if not clip_geoms:
         if input_type == "geopandas":
-            # GeoDataFrame batch
-            import geopandas as gpd
-            batch_copy = batch.copy()
-            # Clip geometries
-            batch_copy['geometry'] = batch_copy.geometry.intersection(clip_geom)
-            # Remove empty geometries
-            batch_copy = batch_copy[~batch_copy.geometry.is_empty]
-            return batch_copy
-        elif input_type == "shapely_list":
-            # List of shapely geometries
-            clipped = []
-            for geom in batch:
-                try:
-                    result = geom.intersection(clip_geom)
-                    if not result.is_empty:
-                        clipped.append(result)
-                except Exception:
-                    # Skip geometries that can't be clipped
-                    pass
-            return clipped
-        else:
-            # Generic case - try to clip each item
-            try:
-                clipped = []
-                for item in batch:
-                    result = item.intersection(clip_geom)
-                    if not result.is_empty:
-                        clipped.append(result)
-                return clipped
-            except AttributeError:
-                raise ValueError(
-                    f"Cannot clip features of type {type(input_features)}. "
-                    "Features must support .intersection() method or be a GeoDataFrame."
-                )
-    
-    # Define merge function
-    def merge_results(results):
-        if input_type == "geopandas":
-            return merge_geodataframe_results(results)
-        elif input_type in ["shapely_list", "generic"]:
-            return merge_list_results(results)
-        return results
-    
-    # Process features in parallel
-    result = processor.process_features(
-        features=input_features,
-        operation=clip_batch,
-        merge_function=merge_results
+            return empty_geodataframe_like(input_features)
+        return []
+
+    worker = _ClipBatchWorker(
+        input_type=input_type,
+        geom_col=geom_col,
+        keep_geom_type=keep_geom_type,
+        on_error=on_error,
     )
-    
-    return result
+
+    results = processor.process_pairwise(
+        features1=input_features,
+        features2=clip_geoms,
+        operation=worker,
+        progress_callback=progress_callback,
+    )
+
+    if input_type == "geopandas":
+        return merge_geodataframe_results(results, template=input_features)
+    return merge_list_results(results)
 
 
-def _get_clip_geometry(clip_features):
-    """
-    Extract or create a unified clip geometry.
-    
-    Parameters
-    ----------
-    clip_features : Any
-        Clip features (GeoDataFrame, geometry, or list)
-    
-    Returns
-    -------
-    Geometry
-        Unified clip geometry
-    """
-    # Check if it's a GeoDataFrame
-    if hasattr(clip_features, 'geometry') and hasattr(clip_features.geometry, 'unary_union'):
-        return clip_features.geometry.unary_union
-    
-    # Check if it's a list/iterable of geometries
-    if hasattr(clip_features, '__iter__') and not hasattr(clip_features, 'geom_type'):
-        try:
-            from shapely.ops import unary_union
-            return unary_union(list(clip_features))
-        except Exception:
-            pass
-    
-    # Assume it's a single geometry
-    return clip_features
+def _get_clip_geometry(clip_features: Any) -> Any:
+    """Backward-compatible helper returning a unified clip geometry."""
+    geoms = extract_geometries(clip_features)
+    if len(geoms) == 1:
+        return geoms[0]
+    return union_geometries(geoms)

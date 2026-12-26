@@ -1,154 +1,120 @@
 """
-Integration test demonstrating all operations work together.
-
-This test shows how different pairwise operations can be chained
-and used together in a realistic workflow.
+Integration tests chaining multiple pairwise geospatial operations
+across single-process, threaded, and multiprocess configurations.
 """
 
 import unittest
+
 try:
     import geopandas as gpd
-    from shapely.geometry import Point, box, LineString
+    from shapely.geometry import Point, box
+
     GEOSPATIAL_AVAILABLE = True
 except ImportError:
     GEOSPATIAL_AVAILABLE = False
 
 from pairwise import (
+    ParallelConfig,
     pairwise_buffer,
     pairwise_clip,
     pairwise_dissolve,
     pairwise_erase,
     pairwise_intersect,
-    pairwise_integrate,
-    ParallelConfig
+    pairwise_simplify,
+    pairwise_spatial_join,
+    pairwise_union,
 )
 
 
 @unittest.skipIf(not GEOSPATIAL_AVAILABLE, "Geospatial libraries not available")
 class TestIntegrationWorkflow(unittest.TestCase):
-    """Integration tests combining multiple pairwise operations."""
-    
-    def test_buffer_and_clip_workflow(self):
-        """Test buffering points then clipping to boundary."""
-        # Create points
-        points = gpd.GeoDataFrame(geometry=[
-            Point(0, 0), Point(2, 2), Point(5, 5)
-        ])
-        
-        # Buffer the points
-        buffered = pairwise_buffer(points, distance=1.5)
+    """End-to-end multi-step GIS workflow tests."""
+
+    def test_buffer_clip_erase_simplify_workflow(self):
+        points = gpd.GeoDataFrame(
+            {"id": [1, 2, 3]},
+            geometry=[Point(0, 0), Point(2, 2), Point(5, 5)],
+            crs="EPSG:3857",
+        )
+        cfg = ParallelConfig(factor=2, backend="threads", min_features=1)
+
+        buffered = pairwise_buffer(points, distance=1.5, config=cfg)
         self.assertEqual(len(buffered), 3)
-        
-        # Clip to study area
+
         study_area = box(0, 0, 3, 3)
-        clipped = pairwise_clip(buffered, study_area)
-        
-        # Should have clipped results
-        self.assertGreater(len(clipped), 0)
-        
-        # All should be within study area
+        clipped = pairwise_clip(buffered, study_area, config=cfg, keep_geom_type=True)
+        self.assertEqual(len(clipped), 2)
         for geom in clipped.geometry:
-            self.assertTrue(geom.within(study_area))
-    
-    def test_intersect_and_dissolve_workflow(self):
-        """Test finding intersections then dissolving results."""
-        # Create overlapping features with categories
-        gdf1 = gpd.GeoDataFrame({
-            'type': ['A', 'B'],
-            'geometry': [box(0, 0, 2, 2), box(1, 1, 3, 3)]
-        })
-        gdf2 = gpd.GeoDataFrame(geometry=[box(0.5, 0.5, 2.5, 2.5)])
-        
-        # Find intersections
-        intersections = pairwise_intersect(gdf1, gdf2)
-        self.assertGreater(len(intersections), 0)
-        
-        # Note: Dissolve on intersections would need attributes to group by
-        # For this test, just verify both operations work
-        self.assertTrue(all(intersections.geometry.is_valid))
-    
-    def test_buffer_erase_workflow(self):
-        """Test buffering then erasing portions."""
-        # Create features
-        features = gpd.GeoDataFrame(geometry=[
-            Point(0, 0), Point(3, 0), Point(6, 0)
-        ])
-        
-        # Buffer the features
-        buffered = pairwise_buffer(features, distance=1.0)
-        self.assertEqual(len(buffered), 3)
-        
-        # Erase a corridor
-        erase_corridor = box(2, -2, 4, 2)
-        erased = pairwise_erase(buffered, erase_corridor)
-        
-        # Should have some results
-        self.assertGreater(len(erased), 0)
-        
-        # Erased features should not significantly overlap with corridor
-        for geom in erased.geometry:
-            if geom.intersects(erase_corridor):
-                overlap = geom.intersection(erase_corridor)
-                self.assertLess(overlap.area, 0.01)
-    
-    def test_clip_dissolve_buffer_workflow(self):
-        """Test a multi-step workflow: clip, dissolve, buffer."""
-        # Create categorized features
-        features = gpd.GeoDataFrame({
-            'category': ['A', 'A', 'B', 'B'],
-            'geometry': [
-                box(0, 0, 1, 1),
-                box(1, 0, 2, 1),
-                box(0, 1, 1, 2),
-                box(5, 5, 6, 6)  # Outside clip area
-            ]
-        })
-        
-        # Step 1: Clip to area of interest
-        clip_area = box(0, 0, 3, 3)
-        clipped = pairwise_clip(features, clip_area)
-        
-        # Should exclude the outlier
+            self.assertTrue(geom.within(study_area) or geom.covered_by(study_area))
+
+        erased = pairwise_erase(clipped, box(0, 0, 1, 1), config=cfg, keep_geom_type=True)
+        self.assertLess(erased.geometry.area.sum(), clipped.geometry.area.sum())
+
+        simplified = pairwise_simplify(erased, tolerance=0.1, config=cfg)
+        self.assertEqual(len(simplified), len(erased))
+        self.assertTrue(all(simplified.geometry.is_valid))
+        self.assertEqual(simplified.crs, points.crs)
+
+    def test_clip_dissolve_spatial_join_workflow(self):
+        features = gpd.GeoDataFrame(
+            {
+                "category": ["A", "A", "B", "B"],
+                "val": [10, 20, 30, 40],
+                "geometry": [
+                    box(0, 0, 1, 1),
+                    box(1, 0, 2, 1),
+                    box(0, 1, 1, 2),
+                    box(5, 5, 6, 6),  # Outside clip
+                ],
+            },
+            crs="EPSG:3857",
+        )
+        cfg = ParallelConfig(factor=2, backend="processes", min_features=1)
+
+        clipped = pairwise_clip(features, box(0, 0, 3, 3), config=cfg)
         self.assertEqual(len(clipped), 3)
-        
-        # Step 2: Dissolve by category
-        dissolved = pairwise_dissolve(clipped, by='category')
-        
-        # Should have 2 categories
-        self.assertLessEqual(len(dissolved), 2)
-        
-        # Step 3: Buffer the dissolved features
-        final = pairwise_buffer(dissolved, distance=0.5)
-        
-        # Should still have 2 features
-        self.assertLessEqual(len(final), 2)
-        self.assertTrue(all(final.geometry.is_valid))
-    
-    def test_parallel_config_consistency(self):
-        """Test that parallel config works across all operations."""
-        config = ParallelConfig(factor=2)
-        
-        # Create test data
-        points = gpd.GeoDataFrame(geometry=[
-            Point(i, 0) for i in range(20)
-        ])
-        
-        # Test each operation with the same config
-        buffered = pairwise_buffer(points, distance=0.5, config=config)
-        self.assertEqual(len(buffered), 20)
-        
-        clip_area = box(-1, -1, 10, 1)
-        clipped = pairwise_clip(buffered, clip_area, config=config)
-        self.assertGreater(len(clipped), 0)
-        
-        # Create features for other operations
-        features = gpd.GeoDataFrame({
-            'cat': ['A'] * 10 + ['B'] * 10,
-            'geometry': buffered.geometry
-        })
-        
-        dissolved = pairwise_dissolve(features, by='cat', config=config)
-        self.assertLessEqual(len(dissolved), 2)
+
+        dissolved = pairwise_dissolve(clipped, by="category", aggfunc="sum", config=cfg)
+        self.assertEqual(len(dissolved), 2)
+
+        probe_points = gpd.GeoDataFrame(
+            {"pid": [1, 2]},
+            geometry=[Point(0.5, 0.5), Point(0.5, 1.5)],
+            crs="EPSG:3857",
+        )
+        joined = pairwise_spatial_join(probe_points, dissolved, predicate="within", config=cfg)
+        self.assertEqual(len(joined), 2)
+        mapping = dict(zip(joined["pid"], joined["category"], strict=True))
+        self.assertEqual(mapping, {1: "A", 2: "B"})
+
+    def test_union_equals_intersect_plus_erases(self):
+        g1 = gpd.GeoDataFrame({"a": [1]}, geometry=[box(0, 0, 2, 2)], crs="EPSG:3857")
+        g2 = gpd.GeoDataFrame({"b": [2]}, geometry=[box(1, 0, 3, 2)], crs="EPSG:3857")
+
+        inter = pairwise_intersect(g1, g2, keep_geom_type=True)
+        e1 = pairwise_erase(g1, g2, keep_geom_type=True)
+        e2 = pairwise_erase(g2, g1, keep_geom_type=True)
+        union = pairwise_union(g1, g2, keep_geom_type=True)
+
+        self.assertAlmostEqual(
+            union.geometry.area.sum(),
+            inter.geometry.area.sum() + e1.geometry.area.sum() + e2.geometry.area.sum(),
+            places=6,
+        )
+
+    def test_progress_callback_in_geospatial_ops(self):
+        points = gpd.GeoDataFrame(
+            geometry=[Point(i, 0) for i in range(20)], crs="EPSG:3857"
+        )
+        events = []
+        pairwise_buffer(
+            points,
+            distance=0.5,
+            config=ParallelConfig(factor=4, backend="threads", min_features=1),
+            progress_callback=lambda done, total: events.append((done, total)),
+        )
+        self.assertEqual(len(events), 4)
+        self.assertEqual(events[-1], (4, 4))
 
 
 if __name__ == "__main__":
